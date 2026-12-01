@@ -1,5 +1,5 @@
 import { parseBlob } from 'music-metadata';
-import type { CoverSource, SyncedLyricLine, TrackLyrics } from '../types/music';
+import type { CoverSource, SyncedLyricLine, SyncedLyricWord, TrackLyrics } from '../types/music';
 
 export interface ParsedFileResult {
   title: string;
@@ -309,19 +309,46 @@ export function parseLrcLyrics(raw: string): SyncedLyricLine[] {
   const lines = raw.split(/\r?\n/);
   const parsed: SyncedLyricLine[] = [];
   const timeTagRegex = /\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
+  const wordTagRegex = /<(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?>/g;
+
+  const toSeconds = (m: RegExpMatchArray): number => {
+    const mins = Number(m[1]);
+    const secs = Number(m[2]);
+    const fracStr = m[3] || '0';
+    const frac = Number(fracStr) / Math.pow(10, fracStr.length);
+    return mins * 60 + secs + frac;
+  };
 
   for (const line of lines) {
     const matches = [...line.matchAll(timeTagRegex)];
     if (matches.length === 0) continue;
-    const text = line.replace(timeTagRegex, '').trim();
+    const rawBody = line.replace(timeTagRegex, '').trim();
+
+    // Parse optional Enhanced LRC inline word timestamps <mm:ss.xx>
+    let words: SyncedLyricWord[] | undefined;
+    const wordMatches = [...rawBody.matchAll(wordTagRegex)];
+    if (wordMatches.length > 0) {
+      const extracted: SyncedLyricWord[] = [];
+      for (let i = 0; i < wordMatches.length; i++) {
+        const wm = wordMatches[i];
+        const wTime = toSeconds(wm);
+        const start = (wm.index ?? 0) + wm[0].length;
+        const end = i + 1 < wordMatches.length ? (wordMatches[i + 1].index ?? rawBody.length) : rawBody.length;
+        const segmentText = rawBody.slice(start, end).trim();
+        if (segmentText && Number.isFinite(wTime)) {
+          extracted.push({ time: wTime, text: segmentText });
+        }
+      }
+      if (extracted.length > 0) {
+        words = extracted;
+      }
+    }
+
+    const text = rawBody.replace(wordTagRegex, '').replace(/\s+/g, ' ').trim();
     for (const m of matches) {
-      const mins = Number(m[1]);
-      const secs = Number(m[2]);
-      const fracStr = m[3] || '0';
-      const frac = Number(fracStr) / Math.pow(10, fracStr.length);
-      const time = mins * 60 + secs + frac;
+      const time = toSeconds(m);
       if (Number.isFinite(time)) {
-        parsed.push({ time, text });
+        parsed.push(words ? { time, text, words } : { time, text });
       }
     }
   }

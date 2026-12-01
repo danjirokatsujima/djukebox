@@ -483,6 +483,8 @@ export function PlayerView({
           <LyricsPanel
             track={activeTrack}
             currentTime={currentTime}
+            duration={duration}
+            isPlaying={isPlaying}
             loading={lyricsLoading}
             onSeek={onSeek}
             onSearchLyrics={onSearchLyrics}

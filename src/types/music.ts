@@ -1,8 +1,14 @@
 export type CoverSource = 'embedded' | 'folder' | 'internet' | 'generated' | 'none';
 
+export interface SyncedLyricWord {
+  time: number; // seconds
+  text: string;
+}
+
 export interface SyncedLyricLine {
   time: number; // seconds
   text: string;
+  words?: SyncedLyricWord[];
 }
 
 export interface TrackLyrics {

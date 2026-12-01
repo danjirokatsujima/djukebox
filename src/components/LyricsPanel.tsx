@@ -1,14 +1,24 @@
 import { Loader2, Minus, Plus, RefreshCw, Search } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import type { Track } from '../types/music';
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { audioEngine } from '../audio/AudioEngine';
+import type { SyncedLyricLine, Track } from '../types/music';
 
 interface LyricsPanelProps {
   track: Track | null;
   currentTime: number;
+  duration?: number;
+  isPlaying?: boolean;
   loading: boolean;
   onSeek: (timeSec: number) => void;
   onSearchLyrics: (trackId: string, artist: string, title: string, album: string) => void;
   onAdjustOffset: (trackId: string, offsetSeconds: number) => void;
+}
+
+interface KaraokeToken {
+  text: string;
+  isSpace: boolean;
+  ws: number;
+  wl: number;
 }
 
 function formatOffset(sec: number): string {
@@ -16,9 +26,114 @@ function formatOffset(sec: number): string {
   return `${sec > 0 ? '+' : ''}${sec.toFixed(1)}s`;
 }
 
+function findActiveLineIndex(synced: SyncedLyricLine[], effectiveTime: number): number {
+  let idx = -1;
+  for (let i = 0; i < synced.length; i++) {
+    if (synced[i].time <= effectiveTime + 0.08) {
+      idx = i;
+    } else {
+      break;
+    }
+  }
+  return idx;
+}
+
+function getLineSweepDuration(
+  synced: SyncedLyricLine[],
+  index: number,
+  trackDuration: number,
+): number {
+  const line = synced[index];
+  if (!line) return 4;
+  const nextLine = synced[index + 1];
+
+  if (line.words && line.words.length > 0) {
+    const fallbackEnd = line.words[line.words.length - 1].time + 1.1;
+    const rawEnd = nextLine ? nextLine.time : fallbackEnd;
+    return Math.max(0.25, rawEnd - line.time);
+  }
+
+  if (nextLine) {
+    const gap = Math.max(0.25, nextLine.time - line.time);
+    if (gap > 10) {
+      const charCount = (line.text || '').length;
+      return Math.min(gap, Math.max(3.0, Math.min(8.5, charCount * 0.12 + 1.0)));
+    }
+    return Math.max(0.25, gap - 0.06);
+  }
+
+  const remaining = trackDuration > line.time ? trackDuration - line.time : 4.5;
+  return Math.max(0.5, Math.min(remaining, 7.5));
+}
+
+function computeLineProgress(
+  synced: SyncedLyricLine[],
+  index: number,
+  effectiveTime: number,
+  trackDuration: number,
+): number {
+  if (index < 0 || index >= synced.length) return 0;
+  const line = synced[index];
+  const sweepDur = getLineSweepDuration(synced, index, trackDuration);
+  const raw = (effectiveTime - line.time) / sweepDur;
+  return Math.max(0, Math.min(1, raw));
+}
+
+function buildKaraokeTokens(
+  line: SyncedLyricLine,
+  sweepDuration: number,
+): KaraokeToken[] {
+  if (line.words && line.words.length > 0) {
+    const tokens: KaraokeToken[] = [];
+    const totalSpan = Math.max(0.25, sweepDuration);
+    for (let i = 0; i < line.words.length; i++) {
+      const w = line.words[i];
+      const nextTime =
+        i + 1 < line.words.length ? line.words[i + 1].time : line.time + totalSpan;
+      const ws = Math.max(0, Math.min(1, (w.time - line.time) / totalSpan));
+      const we = Math.max(ws + 0.01, Math.min(1, (nextTime - line.time) / totalSpan));
+      if (i > 0) {
+        tokens.push({ text: ' ', isSpace: true, ws, wl: 0 });
+      }
+      tokens.push({ text: w.text, isSpace: false, ws, wl: Math.max(0.01, we - ws) });
+    }
+    return tokens;
+  }
+
+  const rawText = line.text || '';
+  if (!rawText.trim()) return [];
+
+  const parts = rawText.split(/(\s+)/);
+  const weights = parts.map((part) => {
+    if (/^\s+$/.test(part)) return 0.35;
+    const core = part.replace(/[^a-zA-Z0-9\u00C0-\u024F\u3040-\u9FFF]/g, '');
+    let w = Math.max(1, core.length || part.length);
+    if (/[,;:]$/.test(part)) w += 0.7;
+    else if (/[.!?]$/.test(part)) w += 1.2;
+    return w;
+  });
+
+  const totalWeight = weights.reduce((acc, w) => acc + w, 0) || 1;
+  let cursor = 0;
+  return parts.map((part, idx) => {
+    const isSpace = /^\s+$/.test(part);
+    const span = weights[idx] / totalWeight;
+    const token: KaraokeToken = {
+      text: part,
+      isSpace,
+      ws: cursor,
+      wl: Math.max(0.01, span),
+    };
+    cursor += span;
+    return token;
+  });
+}
+
 export function LyricsPanel({
   track,
   currentTime,
+  duration = 0,
+  isPlaying = false,
   loading,
   onSeek,
   onSearchLyrics,
@@ -30,6 +145,18 @@ export function LyricsPanel({
   const activeLineRef = useRef<HTMLButtonElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
 
+  const lyrics = track?.lyrics;
+  const offset = lyrics?.offsetSeconds || 0;
+  const effectiveTime = currentTime + offset;
+
+  const syncedLines = lyrics?.synced || [];
+
+  const [activeIndex, setActiveIndex] = useState<number>(() =>
+    syncedLines.length > 0 ? findActiveLineIndex(syncedLines, effectiveTime) : -1,
+  );
+  const activeIndexRef = useRef(activeIndex);
+  activeIndexRef.current = activeIndex;
+
   useEffect(() => {
     if (track) {
       setQueryArtist(track.artist === 'Unknown Artist' ? '' : track.artist);
@@ -37,31 +164,78 @@ export function LyricsPanel({
     }
   }, [track?.id]);
 
-  const lyrics = track?.lyrics;
-  const offset = lyrics?.offsetSeconds || 0;
-  const effectiveTime = currentTime + offset;
-
-  const activeIndex = useMemo(() => {
-    if (!lyrics?.synced || lyrics.synced.length === 0) return -1;
-    let idx = -1;
-    for (let i = 0; i < lyrics.synced.length; i++) {
-      if (lyrics.synced[i].time <= effectiveTime + 0.12) {
-        idx = i;
-      } else {
-        break;
-      }
-    }
-    return idx;
-  }, [lyrics?.synced, effectiveTime]);
-
+  // Immediate sync on seek, offset change, track switch, or pause
   useEffect(() => {
-    if (activeLineRef.current && containerRef.current) {
-      activeLineRef.current.scrollIntoView({
-        behavior: 'smooth',
-        block: 'center',
-      });
+    if (syncedLines.length === 0) {
+      if (activeIndexRef.current !== -1) setActiveIndex(-1);
+      return;
     }
+    const nextIdx = findActiveLineIndex(syncedLines, effectiveTime);
+    if (nextIdx !== activeIndexRef.current) {
+      setActiveIndex(nextIdx);
+    }
+    if (activeLineRef.current && nextIdx >= 0) {
+      const p = computeLineProgress(syncedLines, nextIdx, effectiveTime, duration);
+      activeLineRef.current.style.setProperty('--kp', p.toFixed(4));
+    }
+  }, [syncedLines, effectiveTime, duration]);
+
+  // High-FPS karaoke progress loop during playback
+  useEffect(() => {
+    if (!isPlaying || syncedLines.length === 0) return;
+
+    let rafId = 0;
+    const tick = () => {
+      const audio = audioEngine.getPlayerAudio();
+      const liveBaseTime = audio && !audio.paused ? audio.currentTime : currentTime;
+      const liveEffTime = liveBaseTime + offset;
+      const idx = findActiveLineIndex(syncedLines, liveEffTime);
+
+      if (idx !== activeIndexRef.current) {
+        activeIndexRef.current = idx;
+        setActiveIndex(idx);
+      }
+
+      if (activeLineRef.current && idx >= 0) {
+        const p = computeLineProgress(syncedLines, idx, liveEffTime, duration);
+        activeLineRef.current.style.setProperty('--kp', p.toFixed(4));
+      }
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isPlaying, syncedLines, offset, duration, currentTime]);
+
+  // Apply initial progress immediately after activeIndex switches to a new row
+  useEffect(() => {
+    if (!activeLineRef.current || activeIndex < 0 || syncedLines.length === 0) return;
+    const audio = audioEngine.getPlayerAudio();
+    const liveBaseTime = audio && !audio.paused ? audio.currentTime : currentTime;
+    const p = computeLineProgress(syncedLines, activeIndex, liveBaseTime + offset, duration);
+    activeLineRef.current.style.setProperty('--kp', p.toFixed(4));
   }, [activeIndex]);
+
+  // Center active line strictly inside lyrics scroll container (without scrolling outer viewport)
+  useEffect(() => {
+    const container = containerRef.current;
+    const activeEl = activeLineRef.current;
+    if (!container || !activeEl) return;
+
+    const targetTop =
+      activeEl.offsetTop - container.clientHeight / 2 + activeEl.clientHeight / 2;
+    container.scrollTo({
+      top: Math.max(0, targetTop),
+      behavior: 'smooth',
+    });
+  }, [activeIndex]);
+
+  const activeLineTokens = useMemo(() => {
+    if (activeIndex < 0 || activeIndex >= syncedLines.length) return [];
+    const sweepDur = getLineSweepDuration(syncedLines, activeIndex, duration);
+    return buildKaraokeTokens(syncedLines[activeIndex], sweepDur);
+  }, [syncedLines, activeIndex, duration]);
 
   if (!track) {
     return (
@@ -83,7 +257,7 @@ export function LyricsPanel({
             Lyrics
           </h3>
           <div className="flex items-center gap-1.5 text-xs text-neutral-500 dark:text-neutral-400 truncate">
-            <span>{lyrics?.synced?.length ? 'Synced' : lyrics?.plain ? 'Plain text' : 'Lookup'}</span>
+            <span>{lyrics?.synced?.length ? 'Synced · Karaoke' : lyrics?.plain ? 'Plain text' : 'Lookup'}</span>
             {lyrics?.source && (
               <>
                 <span aria-hidden="true">·</span>
@@ -187,7 +361,7 @@ export function LyricsPanel({
       )}
 
       {/* Lyrics scroll area */}
-      <div ref={containerRef} className="flex-1 overflow-y-auto thin-scroll py-4 pr-1">
+      <div ref={containerRef} className="relative flex-1 overflow-y-auto thin-scroll py-4 pr-1">
         {loading ? (
           <div className="h-full flex flex-col items-center justify-center gap-2 text-neutral-500 dark:text-neutral-400">
             <Loader2 className="w-5 h-5 animate-spin text-[#E05A2B]" />
@@ -200,9 +374,9 @@ export function LyricsPanel({
               No vocal lyrics reported for this recording.
             </p>
           </div>
-        ) : lyrics?.synced && lyrics.synced.length > 0 ? (
+        ) : syncedLines.length > 0 ? (
           <div className="space-y-1.5">
-            {lyrics.synced.map((line, idx) => {
+            {syncedLines.map((line, idx) => {
               const isActive = idx === activeIndex;
               const isPast = idx < activeIndex;
               return (
@@ -211,15 +385,65 @@ export function LyricsPanel({
                   ref={isActive ? activeLineRef : undefined}
                   type="button"
                   onClick={() => onSeek(Math.max(0, line.time - offset))}
-                  className={`w-full text-left px-2.5 py-1.5 rounded-md transition-all duration-150 block ${
+                  style={
                     isActive
-                      ? 'text-neutral-950 dark:text-white font-semibold text-base bg-neutral-200/70 dark:bg-white/10'
+                      ? ({
+                          '--kp': computeLineProgress(
+                            syncedLines,
+                            idx,
+                            effectiveTime,
+                            duration,
+                          ).toFixed(4),
+                        } as CSSProperties)
+                      : undefined
+                  }
+                  className={`relative w-full text-left px-2.5 py-2 rounded-md transition-all duration-150 block overflow-hidden ${
+                    isActive
+                      ? 'karaoke-row font-semibold text-base bg-neutral-200/75 dark:bg-white/[0.08]'
                       : isPast
                         ? 'text-neutral-400 dark:text-neutral-500 text-sm hover:text-neutral-700 dark:hover:text-neutral-300'
                         : 'text-neutral-600 dark:text-neutral-400 text-sm hover:text-neutral-900 dark:hover:text-neutral-200'
                   }`}
                 >
-                  {line.text || '···'}
+                  {isActive ? (
+                    <>
+                      <span className="relative z-10 block leading-snug">
+                        {activeLineTokens.length > 0 ? (
+                          activeLineTokens.map((tok, tIdx) =>
+                            tok.isSpace ? (
+                              <span key={tIdx}>{tok.text}</span>
+                            ) : (
+                              <span
+                                key={tIdx}
+                                className="karaoke-word inline"
+                                style={
+                                  {
+                                    '--ws': tok.ws.toFixed(4),
+                                    '--wl': tok.wl.toFixed(4),
+                                  } as CSSProperties
+                                }
+                              >
+                                {tok.text}
+                              </span>
+                            ),
+                          )
+                        ) : (
+                          <span
+                            className="karaoke-word inline"
+                            style={{ '--ws': '0', '--wl': '1' } as CSSProperties}
+                          >
+                            ···
+                          </span>
+                        )}
+                      </span>
+                      <span
+                        aria-hidden="true"
+                        className="karaoke-progress-bar absolute bottom-0 left-0 right-0 h-[2px] bg-[#E05A2B]/80 dark:bg-[#FF7A45]/85"
+                      />
+                    </>
+                  ) : (
+                    line.text || '···'
+                  )}
                 </button>
               );
             })}

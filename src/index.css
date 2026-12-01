@@ -120,6 +120,38 @@ input[type="range"].dj-crossfader::-webkit-slider-thumb {
   background: rgba(120, 125, 138, 0.45);
 }
 
+/* Karaoke progressive lyric sweep */
+.karaoke-row {
+  --karaoke-lit: #E05A2B;
+  --karaoke-unlit: rgba(24, 24, 27, 0.38);
+}
+
+.dark .karaoke-row {
+  --karaoke-lit: #FF7A45;
+  --karaoke-unlit: rgba(244, 244, 245, 0.42);
+}
+
+.karaoke-word {
+  --wp: clamp(0%, calc(((var(--kp, 0) - var(--ws, 0)) / var(--wl, 1)) * 100%), 100%);
+  background-image: linear-gradient(
+    90deg,
+    var(--karaoke-lit) 0%,
+    var(--karaoke-lit) var(--wp),
+    var(--karaoke-unlit) var(--wp),
+    var(--karaoke-unlit) 100%
+  );
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  color: transparent;
+}
+
+.karaoke-progress-bar {
+  transform: scaleX(clamp(0, var(--kp, 0), 1));
+  transform-origin: left center;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
