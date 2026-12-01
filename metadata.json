@@ -1,0 +1,6 @@
+{
+  "name": "Djukebox",
+  "description": "A local music player with automatic cover art discovery, dynamic synced lyrics, Three.js 2D/3D audio visualizers with custom presets, custom playlists, and a tactile dual-deck DJ mode with live sampling and recording.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
