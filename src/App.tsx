@@ -34,6 +34,7 @@ import {
   loadAllTrackRecords,
   loadCustomVisualizerPresets,
   loadPersistedPlayerState,
+  loadPersistedPlaylistsTabState,
   loadSavedTheme,
   loadSavedView,
   saveActiveView,
@@ -158,6 +159,9 @@ export default function App() {
   const [vizControlsOpen, setVizControlsOpen] = useState<boolean>(() =>
     Boolean(savedPlayer.vizControlsOpen),
   );
+  const [hideSamples, setHideSamples] = useState<boolean>(() =>
+    Boolean(loadPersistedPlaylistsTabState().hideSamples),
+  );
 
   const [lyricsLoading, setLyricsLoading] = useState(false);
   const [coverLoadingId, setCoverLoadingId] = useState<string | null>(null);
@@ -190,9 +194,14 @@ export default function App() {
   const tracksRef = useRef<Track[]>(tracks);
   tracksRef.current = tracks;
 
+  const playerTracks = useMemo(
+    () => (hideSamples ? tracks.filter((t) => !t.isDemo) : tracks),
+    [tracks, hideSamples],
+  );
+
   const activeTrack = useMemo(
-    () => tracks.find((t) => t.id === activeTrackId) || null,
-    [tracks, activeTrackId],
+    () => playerTracks.find((t) => t.id === activeTrackId) || null,
+    [playerTracks, activeTrackId],
   );
 
   // Sync theme to <html class="dark">
@@ -306,14 +315,19 @@ export default function App() {
         setQueueFilter('all');
       }
 
+      const initialHideSamples = Boolean(loadPersistedPlaylistsTabState().hideSamples);
+      const initialPool = initialHideSamples ? combined.filter((t) => !t.isDemo) : combined;
       const savedTrack =
         typeof saved.activeTrackId === 'string'
-          ? combined.find((t) => t.id === saved.activeTrackId)
+          ? initialPool.find((t) => t.id === saved.activeTrackId)
           : undefined;
-      const initialTrack = savedTrack || combined[0] || null;
+      const initialTrack = savedTrack || initialPool[0] || null;
       if (initialTrack) {
         setActiveTrackId(initialTrack.id);
         setDuration(initialTrack.duration);
+      } else {
+        setActiveTrackId(null);
+        setDuration(0);
       }
 
       const mergedPresets = [...BUILT_IN_VISUALIZER_PRESETS, ...savedPresets];
@@ -481,14 +495,42 @@ export default function App() {
     }
   }, [activeTrack?.id]);
 
-  // Next / Previous track navigation
+  // Ensure hidden sample tracks are never active or playing on the Player tab
+  useEffect(() => {
+    if (!hydrated) return;
+    if (hideSamples) {
+      const currentInFull = tracks.find((t) => t.id === activeTrackId);
+      if (currentInFull?.isDemo) {
+        const audio = audioEngine.getPlayerAudio();
+        if (audio) {
+          audio.pause();
+          audio.removeAttribute('src');
+          audio.load();
+        }
+        setIsPlaying(false);
+        setCurrentTime(0);
+        const replacement = playerTracks[0] || null;
+        setActiveTrackId(replacement ? replacement.id : null);
+        setDuration(replacement ? replacement.duration : 0);
+      }
+    } else if (!activeTrackId && tracks.length > 0) {
+      setActiveTrackId(tracks[0].id);
+      setDuration(tracks[0].duration);
+    }
+  }, [hydrated, hideSamples, activeTrackId, tracks, playerTracks]);
+
+  // Next / Previous track navigation (excludes hidden sample tracks)
   const getQueueTrackIds = useCallback((): string[] => {
+    const allowedIds = new Set(playerTracks.map((t) => t.id));
     if (activePlaylistId) {
       const pl = playlists.find((p) => p.id === activePlaylistId);
-      if (pl && pl.trackIds.length > 0) return pl.trackIds;
+      if (pl) {
+        const filtered = pl.trackIds.filter((id) => allowedIds.has(id));
+        if (filtered.length > 0) return filtered;
+      }
     }
-    return tracks.map((t) => t.id);
-  }, [activePlaylistId, playlists, tracks]);
+    return playerTracks.map((t) => t.id);
+  }, [activePlaylistId, playlists, playerTracks]);
 
   const handleNextTrack = useCallback(() => {
     const ids = getQueueTrackIds();
@@ -692,7 +734,7 @@ export default function App() {
   // Player controls
   const handleSelectTrack = (trackId: string, playlistId: string | null = null) => {
     audioEngine.ensureInitialized();
-    const tr = tracks.find((t) => t.id === trackId);
+    const tr = playerTracks.find((t) => t.id === trackId);
     if (!tr) return;
     setActivePlaylistId(playlistId);
     setQueueFilter(playlistId || 'all');
@@ -706,11 +748,12 @@ export default function App() {
   };
 
   const handleTogglePlay = () => {
+    if (!activeTrack) return;
     const ctx = audioEngine.ensureInitialized();
     if (ctx.state === 'suspended') void ctx.resume();
     const audio = audioEngine.getPlayerAudio();
     if (!audio) return;
-    if (!audio.src && activeTrack) {
+    if (!audio.src) {
       audio.src = activeTrack.audioUrl;
       audio.load();
     }
@@ -880,8 +923,8 @@ export default function App() {
 
   const navItems: Array<{ id: AppView; label: string }> = [
     { id: 'player', label: 'Player' },
-    { id: 'dj', label: 'DJ Deck' },
     { id: 'playlists', label: 'Playlists' },
+    { id: 'dj', label: 'DJ Deck' },
   ];
 
   return (
@@ -1025,7 +1068,7 @@ export default function App() {
           <PlayerView
             isDark={theme === 'dark'}
             isActiveTab={view === 'player'}
-            tracks={tracks}
+            tracks={playerTracks}
             playlists={playlists}
             activeTrack={activeTrack}
             activePlaylistId={activePlaylistId}
@@ -1084,6 +1127,8 @@ export default function App() {
             tracks={tracks}
             playlists={playlists}
             hydrated={hydrated}
+            hideSamples={hideSamples}
+            onToggleHideSamples={() => setHideSamples((prev) => !prev)}
             activeTrackId={activeTrackId}
             activePlaylistId={activePlaylistId}
             isPlaying={isPlaying}

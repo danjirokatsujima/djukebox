@@ -13,7 +13,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import type {
   Playlist,
   RepeatMode,
@@ -122,6 +122,8 @@ export function PlayerView({
 }: PlayerViewProps) {
   const [playlistMenuTrackId, setPlaylistMenuTrackId] = useState<string | null>(null);
 
+  const trackMap = useMemo(() => new Map(tracks.map((t) => [t.id, t])), [tracks]);
+
   const activePlaylist = activePlaylistId
     ? playlists.find((p) => p.id === activePlaylistId) || null
     : null;
@@ -130,12 +132,9 @@ export function PlayerView({
     queueFilter !== 'all' ? playlists.find((p) => p.id === queueFilter) || null : null;
 
   const visibleTracks = selectedQueuePlaylist
-    ? (() => {
-        const map = new Map(tracks.map((t) => [t.id, t]));
-        return selectedQueuePlaylist.trackIds
-          .map((id) => map.get(id))
-          .filter((t): t is Track => Boolean(t));
-      })()
+    ? selectedQueuePlaylist.trackIds
+        .map((id) => trackMap.get(id))
+        .filter((t): t is Track => Boolean(t))
     : tracks;
 
   const progress = duration > 0 ? Math.min(1, currentTime / duration) : 0;
@@ -398,12 +397,15 @@ export function PlayerView({
                 <option value="all" className="bg-white dark:bg-[#14161D]">
                   All Tracks ({tracks.length})
                 </option>
-                {playlists.map((pl) => (
-                  <option key={pl.id} value={pl.id} className="bg-white dark:bg-[#14161D]">
-                    {pl.name} ({pl.trackIds.length})
-                    {activePlaylistId === pl.id ? ' · Active' : ''}
-                  </option>
-                ))}
+                {playlists.map((pl) => {
+                  const visibleCount = pl.trackIds.filter((id) => trackMap.has(id)).length;
+                  return (
+                    <option key={pl.id} value={pl.id} className="bg-white dark:bg-[#14161D]">
+                      {pl.name} ({visibleCount})
+                      {activePlaylistId === pl.id ? ' · Active' : ''}
+                    </option>
+                  );
+                })}
               </select>
 
               {activePlaylist && queueFilter !== activePlaylist.id && (

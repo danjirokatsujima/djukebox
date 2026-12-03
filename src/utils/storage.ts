@@ -281,6 +281,7 @@ export function savePersistedPlayerState(state: PersistedPlayerState): void {
 export interface PersistedPlaylistsTabState {
   selectedPlaylistId: string;
   searchQuery: string;
+  hideSamples?: boolean;
 }
 
 export function loadPersistedPlaylistsTabState(): Partial<PersistedPlaylistsTabState> {

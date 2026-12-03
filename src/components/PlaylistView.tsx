@@ -1,4 +1,4 @@
-import { ArrowDown, ArrowUp, FolderPlus, ListMusic, Play, Plus, Search, Trash2, Upload } from 'lucide-react';
+import { ArrowDown, ArrowUp, Eye, EyeOff, FolderPlus, ListMusic, Play, Plus, Search, Trash2, Upload } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import type { Playlist, Track } from '../types/music';
 import {
@@ -11,6 +11,8 @@ interface PlaylistViewProps {
   tracks: Track[];
   playlists: Playlist[];
   hydrated: boolean;
+  hideSamples: boolean;
+  onToggleHideSamples: () => void;
   activeTrackId: string | null;
   activePlaylistId: string | null;
   isPlaying: boolean;
@@ -37,6 +39,8 @@ export function PlaylistView({
   tracks,
   playlists,
   hydrated,
+  hideSamples,
+  onToggleHideSamples,
   activeTrackId,
   activePlaylistId,
   onPlayTrack,
@@ -71,25 +75,35 @@ export function PlaylistView({
     savePersistedPlaylistsTabState({
       selectedPlaylistId,
       searchQuery,
+      hideSamples,
     });
-  }, [selectedPlaylistId, searchQuery]);
+  }, [selectedPlaylistId, searchQuery, hideSamples]);
 
   const trackMap = useMemo(() => new Map(tracks.map((t) => [t.id, t])), [tracks]);
 
   const currentPlaylist =
     selectedPlaylistId === 'all' ? null : playlists.find((p) => p.id === selectedPlaylistId) || null;
 
+  const hasDemoTracks = useMemo(() => tracks.some((t) => Boolean(t.isDemo)), [tracks]);
+
+  const allTracksCount = useMemo(
+    () => (hideSamples ? tracks.filter((t) => !t.isDemo).length : tracks.length),
+    [tracks, hideSamples],
+  );
+
   const displayedItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!currentPlaylist) {
       return tracks
-        .filter(
-          (t) =>
-            !q ||
+        .filter((t) => {
+          if (hideSamples && t.isDemo) return false;
+          if (!q) return true;
+          return (
             t.title.toLowerCase().includes(q) ||
             t.artist.toLowerCase().includes(q) ||
-            t.album.toLowerCase().includes(q),
-        )
+            t.album.toLowerCase().includes(q)
+          );
+        })
         .map((track, idx) => ({ track, playlistIndex: idx }));
     }
 
@@ -97,6 +111,7 @@ export function PlaylistView({
     currentPlaylist.trackIds.forEach((tid, idx) => {
       const tr = trackMap.get(tid);
       if (!tr) return;
+      if (hideSamples && tr.isDemo) return;
       if (
         !q ||
         tr.title.toLowerCase().includes(q) ||
@@ -107,7 +122,7 @@ export function PlaylistView({
       }
     });
     return items;
-  }, [currentPlaylist, tracks, trackMap, searchQuery]);
+  }, [currentPlaylist, tracks, trackMap, searchQuery, hideSamples]);
 
   const totalDuration = useMemo(() => {
     return displayedItems.reduce((acc, item) => acc + (item.track.duration || 0), 0);
@@ -141,7 +156,7 @@ export function PlaylistView({
             <ListMusic className="w-4 h-4 shrink-0" />
             <span>All Local Tracks</span>
           </span>
-          <span className="text-xs font-mono tabular-nums opacity-75">{tracks.length}</span>
+          <span className="text-xs font-mono tabular-nums opacity-75">{allTracksCount}</span>
         </button>
 
         {/* Create new playlist */}
@@ -256,11 +271,11 @@ export function PlaylistView({
                 </button>
               </form>
             ) : (
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
                 <h1 className="text-xl font-bold text-neutral-950 dark:text-white truncate">
                   {currentPlaylist ? currentPlaylist.name : 'All Local Tracks'}
                 </h1>
-                {currentPlaylist && (
+                {currentPlaylist ? (
                   <button
                     type="button"
                     onClick={() => setEditingName(currentPlaylist.name)}
@@ -268,6 +283,31 @@ export function PlaylistView({
                   >
                     Rename
                   </button>
+                ) : (
+                  hasDemoTracks && (
+                    <button
+                      type="button"
+                      onClick={onToggleHideSamples}
+                      aria-pressed={hideSamples}
+                      title={
+                        hideSamples
+                          ? 'Show Djukebox sample tracks'
+                          : 'Hide Djukebox sample tracks'
+                      }
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border transition-colors shrink-0 ${
+                        hideSamples
+                          ? 'border-[#E05A2B]/40 bg-[#E05A2B]/12 text-[#E05A2B]'
+                          : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300 hover:border-[#E05A2B] hover:text-[#E05A2B]'
+                      }`}
+                    >
+                      {hideSamples ? (
+                        <Eye className="w-3.5 h-3.5" />
+                      ) : (
+                        <EyeOff className="w-3.5 h-3.5" />
+                      )}
+                      <span>{hideSamples ? 'Samples Hidden' : 'Hide Samples'}</span>
+                    </button>
+                  )
                 )}
               </div>
             )}
@@ -334,13 +374,26 @@ export function PlaylistView({
           {displayedItems.length === 0 ? (
             <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center px-6">
               <p className="text-sm font-medium text-neutral-700 dark:text-neutral-300">
-                {currentPlaylist ? 'This playlist is empty' : 'No matching tracks'}
+                {currentPlaylist
+                  ? 'This playlist is empty'
+                  : hideSamples && !searchQuery.trim()
+                    ? 'Djukebox sample tracks are hidden'
+                    : 'No matching tracks'}
               </p>
               <p className="text-xs text-neutral-500 dark:text-neutral-400 mt-1 max-w-sm">
                 {currentPlaylist
                   ? 'Switch to All Local Tracks and click "+ Playlist" on any song to add it here.'
                   : 'Add local MP3, WAV, FLAC, or OGG files using the Files or Folder buttons.'}
               </p>
+              {!currentPlaylist && hideSamples && hasDemoTracks && (
+                <button
+                  type="button"
+                  onClick={onToggleHideSamples}
+                  className="mt-3 text-xs font-medium text-[#E05A2B] hover:underline"
+                >
+                  Show Djukebox sample tracks
+                </button>
+              )}
             </div>
           ) : (
             <div className="divide-y divide-neutral-200/70 dark:divide-white/5">
