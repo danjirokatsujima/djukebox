@@ -11,6 +11,7 @@ interface VisualizerCanvasProps {
   isDark: boolean;
   className?: string;
   interactive?: boolean;
+  active?: boolean;
 }
 
 // Pre-allocated scratch math helpers (zero GC inside animation loop)
@@ -23,6 +24,7 @@ const _colorA = new THREE.Color();
 const _colorB = new THREE.Color();
 const _colorMix = new THREE.Color();
 const _colorWhite = new THREE.Color(0xffffff);
+const _zAxis = new THREE.Vector3(0, 0, 1);
 
 function createSoftParticleTexture(): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
@@ -49,16 +51,26 @@ export function VisualizerCanvas({
   isDark,
   className = '',
   interactive = true,
+  active = true,
 }: VisualizerCanvasProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const effectRef = useRef<VisualizerEffectId>(effect);
   const paramsRef = useRef<VisualizerParams>(params);
   const isDarkRef = useRef<boolean>(isDark);
+  const activeRef = useRef<boolean>(active);
+  const resumeLoopRef = useRef<(() => void) | null>(null);
   const [contextLost, setContextLost] = useState(false);
 
   effectRef.current = effect;
   paramsRef.current = params;
   isDarkRef.current = isDark;
+  activeRef.current = active;
+
+  useEffect(() => {
+    if (active && resumeLoopRef.current) {
+      resumeLoopRef.current();
+    }
+  }, [active]);
 
   useEffect(() => {
     audioEngine.setAnalyserSmoothing(params.smoothing);
@@ -167,8 +179,10 @@ export function VisualizerCanvas({
     // =========================================================================
     const slimeGroup = new THREE.Group();
     const SPIKE_COUNT = 42;
+    const WAVE_TAPS = 24;
     const spikeDirs: THREE.Vector3[] = [];
     const spikeAudio: number[] = new Array<number>(SPIKE_COUNT).fill(0);
+    const waveSamples: number[] = new Array<number>(WAVE_TAPS).fill(0);
     const goldenAngle = Math.PI * (3 - Math.sqrt(5));
     for (let i = 0; i < SPIKE_COUNT; i++) {
       const y = 1 - (i / (SPIKE_COUNT - 1)) * 2;
@@ -183,9 +197,12 @@ export function VisualizerCanvas({
       uBass: { value: 0 },
       uMid: { value: 0 },
       uTreble: { value: 0 },
+      uRms: { value: 0 },
+      uTransient: { value: 0 },
       uComplexity: { value: 0.7 },
       uSpikeDirs: { value: spikeDirs },
       uSpikeAudio: { value: spikeAudio },
+      uWave: { value: waveSamples },
     };
 
     const ferroGeo = new THREE.IcosahedronGeometry(1.0, 5);
@@ -197,16 +214,19 @@ export function VisualizerCanvas({
       clearcoatRoughness: 0.025,
       envMapIntensity: 2.3,
     });
-    ferroMat.customProgramCacheKey = () => 'ferrofluid-unified-v2';
+    ferroMat.customProgramCacheKey = () => 'ferrofluid-unified-v3-wave';
     ferroMat.onBeforeCompile = (shader) => {
       shader.uniforms.uTime = ferroUniforms.uTime;
       shader.uniforms.uPlayMorph = ferroUniforms.uPlayMorph;
       shader.uniforms.uBass = ferroUniforms.uBass;
       shader.uniforms.uMid = ferroUniforms.uMid;
       shader.uniforms.uTreble = ferroUniforms.uTreble;
+      shader.uniforms.uRms = ferroUniforms.uRms;
+      shader.uniforms.uTransient = ferroUniforms.uTransient;
       shader.uniforms.uComplexity = ferroUniforms.uComplexity;
       shader.uniforms.uSpikeDirs = ferroUniforms.uSpikeDirs;
       shader.uniforms.uSpikeAudio = ferroUniforms.uSpikeAudio;
+      shader.uniforms.uWave = ferroUniforms.uWave;
 
       shader.vertexShader = shader.vertexShader
         .replace(
@@ -217,66 +237,103 @@ export function VisualizerCanvas({
           uniform float uBass;
           uniform float uMid;
           uniform float uTreble;
+          uniform float uRms;
+          uniform float uTransient;
           uniform float uComplexity;
           uniform vec3 uSpikeDirs[42];
           uniform float uSpikeAudio[42];
+          uniform float uWave[24];
+
+          float sampleFerroWave(float u) {
+            float pos = clamp(u, 0.0, 1.0) * 23.0;
+            float sumW = 0.0;
+            float sumV = 0.0;
+            for (int j = 0; j < 24; j++) {
+              float d = abs(pos - float(j));
+              float w = max(0.0, 1.0 - d);
+              w = w * w * (3.0 - 2.0 * w);
+              sumW += w;
+              sumV += w * uWave[j];
+            }
+            return sumV / max(sumW, 1e-5);
+          }
 
           vec3 evalFerroFluid(vec3 dir) {
-            float k = 60.0;
+            float waveX = sampleFerroWave(0.5 + 0.48 * (dir.x * cos(uTime * 0.45) + dir.z * sin(uTime * 0.45)));
+            float waveY = sampleFerroWave(0.5 + 0.48 * (dir.y * 0.85 + dir.z * 0.15));
+            float waveZ = sampleFerroWave(0.5 + 0.48 * (-dir.x * sin(uTime * 0.32) + dir.z * cos(uTime * 0.32)));
+
+            // Organic waveform-driven curl warp so spikes sway, cluster, and surge freely when playing
+            vec3 waveWarp = vec3(
+              waveY * 0.22 + sin(dir.y * 3.4 + uTime * 2.1) * (0.04 + uMid * 0.14),
+              waveX * 0.20 + cos(dir.x * 3.1 - uTime * 1.7) * (0.04 + uBass * 0.15),
+              waveZ * 0.22 + sin(dir.z * 3.4 + uTime * 1.9) * (0.04 + uTreble * 0.14)
+            );
+            vec3 evalDir = normalize(dir + waveWarp * uPlayMorph * (0.55 + uComplexity * 0.45));
+
+            float k = mix(60.0, 44.0, uPlayMorph * 0.45);
             float sumExp = 0.0;
             float weightedAudio = 0.0;
             for (int i = 0; i < 42; i++) {
-              float align = dot(dir, uSpikeDirs[i]);
+              float align = dot(evalDir, uSpikeDirs[i]);
               float sAudio = uSpikeAudio[i];
-              float micro = 0.0011 * sin(uTime * 1.1 + float(i) * 1.73) + sAudio * 0.0038 * uPlayMorph;
+              float micro = 0.0011 * sin(uTime * 1.1 + float(i) * 1.73) + sAudio * 0.015 * uPlayMorph;
               float w = exp(k * (align + micro - 1.0));
               sumExp += w;
               weightedAudio += w * sAudio;
             }
             float avgAudio = weightedAudio / max(sumExp, 1e-6);
             float dSmooth = 1.0 + log(max(sumExp, 1e-6)) / k;
-            float t = clamp((dSmooth - 0.968) / 0.032, 0.0, 1.0);
-            float spikeProfile = pow(t, 1.55);
+            float t = clamp((dSmooth - 0.962) / 0.038, 0.0, 1.0);
+            float spikeProfile = pow(t, 1.48);
 
-            // Base Rosensweig hedgehog geometry (rest state)
+            // Base Rosensweig hedgehog geometry (rest state preserved at uPlayMorph == 0)
             float restSpikeAmp = 0.44 + uComplexity * 0.14;
-            float activeSpikeScale = mix(1.0, 0.72 + avgAudio * 0.68, uPlayMorph);
-            float r = 0.78 + spikeProfile * restSpikeAmp * activeSpikeScale;
+            float waveSpikeDrive = abs(waveX) * 0.38 + abs(waveY) * 0.34 + abs(waveZ) * 0.28;
+            float activeSpikeScale = mix(
+              1.0,
+              0.58 + avgAudio * 1.38 + uTransient * 0.85 + waveSpikeDrive,
+              uPlayMorph
+            );
+            float coreBreath = 1.0 + uPlayMorph * (uBass * 0.16 + uRms * 0.12 + waveY * 0.14);
+            float r = 0.78 * coreBreath + spikeProfile * restSpikeAmp * activeSpikeScale;
             vec3 p = dir * r;
-            p.y *= 0.94;
+            p.y *= mix(0.94, 0.98 + uBass * 0.14, uPlayMorph);
 
-            // Played state derived directly from the rest hedgehog:
+            // Free multi-directional waveform response derived smoothly from the rest state
             if (uPlayMorph > 0.001) {
-              // 1. Basal hemisphere settles into a wavy liquid ferrofluid pool on the surface
-              float poolMask = smoothstep(0.18, -0.78, dir.y);
-              float poolSpread = 1.0 + uPlayMorph * poolMask * (0.48 + uBass * 0.22);
+              // 1. Traveling spherical waveform displacement across all directions
+              float waveField = (waveX * 0.42 + waveY * 0.36 + waveZ * 0.22);
+              float capillary = sin(dot(dir, vec3(6.5, 8.2, 5.4)) + uTime * 4.4) * (0.012 + uTreble * 0.068);
+              p += dir * uPlayMorph * (waveField * (0.28 + uRms * 0.42) + capillary);
+
+              // 2. Soft breathing liquid base (gentle floor cushion without pinning the body rigidly)
+              float poolMask = smoothstep(0.05, -0.82, dir.y);
+              float poolSpread = 1.0 + uPlayMorph * poolMask * (0.34 + uBass * 0.32 + abs(waveX) * 0.24);
               p.xz *= poolSpread;
 
-              float sFloor = mix(-1.45, -1.04, uPlayMorph);
+              float sFloor = mix(-1.58, -1.16 - uBass * 0.12 + waveY * 0.10, uPlayMorph);
               float diff = p.y - sFloor;
-              float cushionedY = sFloor + 0.5 * (diff + sqrt(diff * diff + 0.055));
-              p.y = mix(p.y, cushionedY, smoothstep(0.05, 0.88, uPlayMorph));
+              float cushionedY = sFloor + 0.5 * (diff + sqrt(diff * diff + 0.095));
+              p.y = mix(p.y, cushionedY, smoothstep(0.08, 0.92, uPlayMorph) * 0.78);
 
-              // 2. Flank spikes stretch outward & curl slightly upward as budding droplet arms
-              float flankBand = smoothstep(-0.22, 0.12, dir.y) * smoothstep(0.84, 0.44, dir.y);
-              float armStretch = uPlayMorph * flankBand * pow(spikeProfile, 1.15) * (0.14 + avgAudio * 0.36 + uTreble * 0.18);
-              p += dir * armStretch;
-              p.y += armStretch * 0.44;
+              // 3. Free radial tendril eruptions along flanks & upper lobes driven by frequency + waveform
+              float lobeMask = smoothstep(-0.45, 0.85, dir.y);
+              float radialBurst = uPlayMorph * lobeMask * pow(spikeProfile, 1.08) *
+                (0.18 + avgAudio * 0.62 + abs(waveZ) * 0.32 + uTransient * 0.42);
+              p += evalDir * radialBurst;
 
-              // 3. Upper central spike stretches into an arching spire with pinched neck & bulbous droplet tip
-              float spireMask = smoothstep(0.32, 0.96, dir.y);
-              float spireLift = uPlayMorph * (0.76 + uBass * 0.46 + uMid * 0.18) * pow(spireMask, 1.35);
+              // 4. Organic dancing crown & liquid sway following audio energy
+              float spireMask = smoothstep(0.22, 0.96, dir.y);
+              float spireLift = uPlayMorph * (0.38 + uBass * 0.58 + uTransient * 0.44 + max(0.0, waveY) * 0.38) * pow(spireMask, 1.35);
               p.y += spireLift;
 
-              float columnTaper = mix(1.0, 0.36, smoothstep(0.35, 0.82, dir.y));
-              float neckPinch = -0.13 * exp(-pow((dir.y - 0.89) / 0.045, 2.0));
-              float tipBulb = 0.27 * exp(-pow((dir.y - 0.965) / 0.032, 2.0));
-              float radialShape = mix(1.0, max(0.18, columnTaper + neckPinch + tipBulb), uPlayMorph * smoothstep(0.28, 0.65, dir.y));
-              p.xz *= radialShape;
-
-              float swayAmp = uPlayMorph * (0.24 + uMid * 0.22 + uBass * 0.12) * pow(spireMask, 1.5);
-              p.x += sin(uTime * 1.35 + 0.4) * swayAmp;
-              p.z += cos(uTime * 1.05 - 0.3) * swayAmp * 0.78;
+              float swayPhase = uTime * 1.45;
+              vec2 swayVec = vec2(
+                sin(swayPhase + waveX * 2.2) * (0.22 + uMid * 0.32 + abs(waveX) * 0.24),
+                cos(swayPhase * 0.82 + waveZ * 2.2) * (0.20 + uTreble * 0.28 + abs(waveZ) * 0.24)
+              );
+              p.xz += swayVec * uPlayMorph * pow(0.35 + 0.65 * abs(dir.y), 1.3);
             }
 
             return p;
@@ -644,18 +701,31 @@ export function VisualizerCanvas({
     // =========================================================================
     const neuralGroup = new THREE.Group();
     const nnLayerSizes = [7, 11, 14, 14, 11, 7];
+    const NN_WAVE_TAPS = 32;
+    const nnWaveTaps = new Float32Array(NN_WAVE_TAPS);
+    const sampleNnWave = (u: number): number => {
+      const clamped = Math.max(0, Math.min(1, u)) * (NN_WAVE_TAPS - 1);
+      const i0 = Math.floor(clamped);
+      const i1 = Math.min(NN_WAVE_TAPS - 1, i0 + 1);
+      const f = clamped - i0;
+      const smoothF = f * f * (3 - 2 * f);
+      return nnWaveTaps[i0] * (1 - smoothF) + nnWaveTaps[i1] * smoothF;
+    };
+
     const nnNodes: Array<{
       baseX: number;
       baseY: number;
       x: number;
       y: number;
+      kickX: number;
+      kickY: number;
       layer: number;
       binIdx: number;
       phase: number;
       activation: number;
       signalHit: number;
       baseScale: number;
-      outgoing: number[];
+      links: Array<{ edgeIdx: number; dir: 1 | -1 }>;
     }> = [];
 
     const layerRanges: Array<{ start: number; count: number }> = [];
@@ -669,15 +739,15 @@ export function VisualizerCanvas({
       const start = nnNodes.length;
       layerRanges.push({ start, count });
       const u = l / (nnLayerSizes.length - 1);
-      const baseLayerX = (u - 0.5) * 5.6;
-      const layerArch = Math.sin(u * Math.PI) * 0.25;
+      const baseLayerX = (u - 0.5) * 5.2;
+      const layerArch = Math.sin(u * Math.PI) * 0.28;
 
       for (let j = 0; j < count; j++) {
         const v = count > 1 ? j / (count - 1) - 0.5 : 0;
-        const spreadY = (2.35 + layerArch * 1.4) * v;
+        const spreadY = (2.25 + layerArch * 1.35) * v;
         const idxSeed = start + j + 1;
-        const jx = (pseudoRand(idxSeed * 3.1) - 0.5) * 0.42;
-        const jy = (pseudoRand(idxSeed * 7.7) - 0.5) * 0.28;
+        const jx = (pseudoRand(idxSeed * 3.1) - 0.5) * 0.54;
+        const jy = (pseudoRand(idxSeed * 7.7) - 0.5) * 0.36;
         const bx = baseLayerX + jx;
         const by = spreadY + jy;
         const binIdx = Math.min(250, 2 + Math.floor((l * 24 + (j / Math.max(1, count)) * 42) % 180));
@@ -687,23 +757,26 @@ export function VisualizerCanvas({
           baseY: by,
           x: bx,
           y: by,
+          kickX: 0,
+          kickY: 0,
           layer: l,
           binIdx,
           phase: pseudoRand(idxSeed * 11.3) * Math.PI * 2,
           activation: 0.12,
           signalHit: 0,
           baseScale: 0.78 + pseudoRand(idxSeed * 5.3) * 0.42,
-          outgoing: [],
+          links: [],
         });
       }
     }
 
     const nnNodeCount = nnNodes.length;
-    const nnEdges: Array<{ from: number; to: number; phase: number; weight: number }> = [];
+    const nnEdges: Array<{ from: number; to: number; phase: number; weight: number; bow: number }> = [];
     const addNnEdge = (from: number, to: number, phase: number, weight: number) => {
       const idx = nnEdges.length;
-      nnEdges.push({ from, to, phase, weight });
-      nnNodes[from].outgoing.push(idx);
+      nnEdges.push({ from, to, phase, weight, bow: 0 });
+      nnNodes[from].links.push({ edgeIdx: idx, dir: 1 });
+      nnNodes[to].links.push({ edgeIdx: idx, dir: -1 });
     };
 
     // 1. Primary backbone forward edges across all layers first (always active)
@@ -731,7 +804,7 @@ export function VisualizerCanvas({
           const j = centerTarget + offset;
           if (j >= 0 && j < next.count) {
             const bIdx = next.start + j;
-            addNnEdge(aIdx, bIdx, pseudoRand(aIdx * 23 + bIdx * 37) * Math.PI * 2, 0.72);
+            addNnEdge(aIdx, bIdx, pseudoRand(aIdx * 23 + bIdx * 37) * Math.PI * 2, 0.74);
           }
         }
       }
@@ -745,20 +818,21 @@ export function VisualizerCanvas({
         const aIdx = curr.start + i;
         const normY = curr.count > 1 ? i / (curr.count - 1) : 0.5;
         const skipJ = Math.min(skipLayer.count - 1, Math.round(normY * (skipLayer.count - 1)));
-        addNnEdge(aIdx, skipLayer.start + skipJ, pseudoRand(aIdx * 43 + skipJ * 17) * Math.PI * 2, 0.55);
+        addNnEdge(aIdx, skipLayer.start + skipJ, pseudoRand(aIdx * 43 + skipJ * 17) * Math.PI * 2, 0.58);
       }
     }
     for (let l = 1; l < layerRanges.length - 1; l++) {
       const curr = layerRanges[l];
       for (let i = 0; i < curr.count - 1; i += 2) {
-        addNnEdge(curr.start + i, curr.start + i + 1, pseudoRand((curr.start + i) * 29) * Math.PI * 2, 0.5);
+        addNnEdge(curr.start + i, curr.start + i + 1, pseudoRand((curr.start + i) * 29) * Math.PI * 2, 0.54);
       }
     }
 
+    const NN_EDGE_SEGS = 6;
     const nnEdgeCount = nnEdges.length;
     const edgeSignalBoost = new Float32Array(nnEdgeCount);
-    const nnEdgePos = new Float32Array(nnEdgeCount * 2 * 3);
-    const nnEdgeCol = new Float32Array(nnEdgeCount * 2 * 3);
+    const nnEdgePos = new Float32Array(nnEdgeCount * NN_EDGE_SEGS * 2 * 3);
+    const nnEdgeCol = new Float32Array(nnEdgeCount * NN_EDGE_SEGS * 2 * 3);
     const nnEdgeGeo = new THREE.BufferGeometry();
     nnEdgeGeo.setAttribute('position', new THREE.BufferAttribute(nnEdgePos, 3));
     nnEdgeGeo.setAttribute('color', new THREE.BufferAttribute(nnEdgeCol, 3));
@@ -772,15 +846,16 @@ export function VisualizerCanvas({
     const nnEdgeLines = new THREE.LineSegments(nnEdgeGeo, nnEdgeMat);
     neuralGroup.add(nnEdgeLines);
 
-    // Traveling modulated electric signal pulses propagating across connected nodes
-    const nnPulseCount = Math.min(110, nnEdgeCount);
+    // Traveling modulated electric signal pulses propagating across curved connected axons
+    const nnPulseCount = Math.min(128, nnEdgeCount);
     const inputLayerEdgesCount = nnLayerSizes[0];
-    const nnPulses: Array<{ edgeIdx: number; t: number; speed: number; seed: number }> = [];
+    const nnPulses: Array<{ edgeIdx: number; dir: 1 | -1; t: number; speed: number; seed: number }> = [];
     for (let i = 0; i < nnPulseCount; i++) {
       nnPulses.push({
-        edgeIdx: i % nnLayerSizes[0],
+        edgeIdx: i % nnEdgeCount,
+        dir: i % 5 === 0 ? -1 : 1,
         t: pseudoRand(i * 13.7),
-        speed: 0.55 + pseudoRand(i * 23.1) * 0.75,
+        speed: 0.55 + pseudoRand(i * 23.1) * 0.85,
         seed: i,
       });
     }
@@ -896,7 +971,6 @@ export function VisualizerCanvas({
 
     // Pure quad wireframe indices (horizontal X + longitudinal Z, zero diagonals)
     const rwWireIndices: number[] = [];
-    const rwTriIndices: number[] = [];
     for (let r = 0; r < rwRows; r++) {
       for (let c = 0; c < rwCols; c++) {
         const idx = r * rwCols + c;
@@ -905,13 +979,6 @@ export function VisualizerCanvas({
         }
         if (r < rwRows - 1) {
           rwWireIndices.push(idx, idx + rwCols);
-        }
-        if (r < rwRows - 1 && c < rwCols - 1) {
-          const a = idx;
-          const b = idx + 1;
-          const d = idx + rwCols;
-          const e = idx + rwCols + 1;
-          rwTriIndices.push(a, d, b, b, d, e);
         }
       }
     }
@@ -928,23 +995,10 @@ export function VisualizerCanvas({
       vertexColors: true,
       transparent: true,
       opacity: 0.92,
+      depthWrite: false,
     });
     const rainbowWireMesh = new THREE.LineSegments(rainbowWireGeo, rainbowWireMat);
     rainbowGroup.add(rainbowWireMesh);
-
-    // Occlusion surface matching background color so front hills hide rear grid lines cleanly
-    const rainbowOccludeGeo = new THREE.BufferGeometry();
-    rainbowOccludeGeo.setAttribute('position', rwPosAttr);
-    rainbowOccludeGeo.setIndex(rwTriIndices);
-    const rainbowOccludeMat = new THREE.MeshBasicMaterial({
-      color: 0x090a0d,
-      side: THREE.DoubleSide,
-      polygonOffset: true,
-      polygonOffsetFactor: 1.5,
-      polygonOffsetUnits: 1.5,
-    });
-    const rainbowOccludeMesh = new THREE.Mesh(rainbowOccludeGeo, rainbowOccludeMat);
-    rainbowGroup.add(rainbowOccludeMesh);
 
     // Secondary intersecting luminous wave layer for layered depth & ridge glow
     const rw2Cols = 64;
@@ -995,6 +1049,96 @@ export function VisualizerCanvas({
     const rwBandValues = new Float32Array(rwCols);
     scene.add(rainbowGroup);
 
+    // =========================================================================
+    // 6. 2D CIRCULAR RGB SPECTRUM (Glowing Capsule Radial Rainbow Ring)
+    // =========================================================================
+    const circularGroup = new THREE.Group();
+    const CIRC_BARS = 84;
+    const CIRC_BAR_RADIUS = 0.022;
+    const CIRC_QUAD_W = 0.22;
+    const circBarValues = new Float32Array(CIRC_BARS);
+    const circScratch = new Float32Array(CIRC_BARS);
+
+    const circQuadGeo = new THREE.PlaneGeometry(1, 1);
+    const circBarSpecs = new Float32Array(CIRC_BARS * 4);
+    const circBarSpecAttr = new THREE.InstancedBufferAttribute(circBarSpecs, 4);
+    circQuadGeo.setAttribute('aBarSpec', circBarSpecAttr);
+
+    const circBarMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      uniforms: {
+        uBarRadius: { value: CIRC_BAR_RADIUS },
+        uQuadW: { value: CIRC_QUAD_W },
+        uGlow: { value: 1.0 },
+        uIsDark: { value: 1.0 },
+      },
+      vertexShader: /* glsl */ `
+        attribute vec4 aBarSpec; // x: halfLen, y: hue, z: energy, w: quadH
+        uniform float uQuadW;
+        varying vec2 vLocal;
+        varying float vHalfLen;
+        varying float vHue;
+        varying float vEnergy;
+
+        void main() {
+          vHalfLen = aBarSpec.x;
+          vHue = aBarSpec.y;
+          vEnergy = aBarSpec.z;
+          float quadH = aBarSpec.w;
+          vLocal = vec2((uv.x - 0.5) * uQuadW, (uv.y - 0.5) * quadH);
+          vec4 mvPosition = modelViewMatrix * instanceMatrix * vec4(position, 1.0);
+          gl_Position = projectionMatrix * mvPosition;
+        }
+      `,
+      fragmentShader: /* glsl */ `
+        uniform float uBarRadius;
+        uniform float uGlow;
+        uniform float uIsDark;
+        varying vec2 vLocal;
+        varying float vHalfLen;
+        varying float vHue;
+        varying float vEnergy;
+
+        void main() {
+          float dy = max(0.0, abs(vLocal.y) - vHalfLen);
+          float d = length(vec2(vLocal.x, dy)) - uBarRadius;
+
+          // Saturated RGB rainbow hue color
+          vec3 k = clamp(abs(mod(vHue * 6.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
+          vec3 pureRgb = mix(vec3(0.5), k, 0.98);
+
+          // Crisp capsule fill + bright white-hot core + neon RGB border
+          float bodyMask = 1.0 - smoothstep(-0.0025, 0.0035, d);
+          float coreMask = 1.0 - smoothstep(-0.011, -0.004, d);
+
+          vec3 coreColor = uIsDark > 0.5
+            ? mix(pureRgb * 1.15, vec3(1.0), clamp(0.76 + vEnergy * 0.16, 0.0, 0.96))
+            : mix(pureRgb * 0.9, vec3(1.0), 0.45);
+          vec3 rimColor = uIsDark > 0.5 ? pureRgb * 1.08 : pureRgb * 0.85;
+          vec3 bodyColor = mix(rimColor, coreColor, coreMask);
+
+          // Soft colored outer neon aura that fades cleanly before quad border
+          float haloDist = max(0.0, d);
+          float haloFalloff = exp(-haloDist * (28.0 - clamp(uGlow, 0.0, 1.5) * 9.0));
+          float edgeFade = 1.0 - smoothstep(0.055, 0.088, haloDist);
+          float haloAlpha = haloFalloff * edgeFade * (0.24 + uGlow * 0.34 + vEnergy * 0.24);
+
+          vec3 haloColor = uIsDark > 0.5 ? pureRgb * 1.18 : pureRgb * 0.88;
+          vec3 finalRgb = mix(haloColor, bodyColor, bodyMask);
+          float finalAlpha = clamp(max(bodyMask, haloAlpha), 0.0, 1.0);
+          if (finalAlpha < 0.004) discard;
+
+          gl_FragColor = vec4(finalRgb, finalAlpha);
+        }
+      `,
+    });
+
+    const circInstanced = new THREE.InstancedMesh(circQuadGeo, circBarMat, CIRC_BARS);
+    circInstanced.frustumCulled = false;
+    circularGroup.add(circInstanced);
+    scene.add(circularGroup);
+
     // Resize observer for container
     const handleResize = () => {
       if (!container) return;
@@ -1021,11 +1165,14 @@ export function VisualizerCanvas({
     const clock = new THREE.Clock();
     let elapsedTotal = 0;
     let frameId = 0;
+    let loopRunning = false;
     let disposed = false;
     let smoothBass = 0;
     let smoothMid = 0;
     let smoothTreble = 0;
     let smoothRms = 0;
+    let prevRawRms = 0;
+    let smoothTransient = 0;
     let ferroActive = 0;
 
     function afterDraw(cb: () => void) {
@@ -1033,7 +1180,10 @@ export function VisualizerCanvas({
       const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
       gl.flush();
       const poll = () => {
-        if (disposed) return;
+        if (disposed || !activeRef.current) {
+          loopRunning = false;
+          return;
+        }
         const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
         if (state === gl.UNSIGNALED) {
           frameId = window.setTimeout(poll, 5);
@@ -1046,7 +1196,11 @@ export function VisualizerCanvas({
     }
 
     const tick = () => {
-      if (disposed) return;
+      if (disposed || !activeRef.current) {
+        loopRunning = false;
+        return;
+      }
+      loopRunning = true;
 
       const delta = Math.min(clock.getDelta(), 0.08);
       const p = paramsRef.current;
@@ -1070,6 +1224,12 @@ export function VisualizerCanvas({
       smoothTreble = THREE.MathUtils.lerp(smoothTreble, audio.treble * sens, lerpAlpha);
       smoothRms = THREE.MathUtils.lerp(smoothRms, audio.rms * sens, lerpAlpha);
 
+      const rawEnergy = audio.rms + audio.bass * 0.6 + audio.mid * 0.4 + audio.treble * 0.3;
+      const isAudioActive = audioEngine.isPlaying() || rawEnergy > 0.008;
+      const rmsDelta = Math.max(0, audio.rms - prevRawRms);
+      prevRawRms = audio.rms;
+      smoothTransient = Math.max(smoothTransient * Math.exp(-8.5 * delta), Math.min(1.6, rmsDelta * 6.5 * sens));
+
       _colorA.set(p.primaryColor);
       _colorB.set(p.secondaryColor);
 
@@ -1079,8 +1239,12 @@ export function VisualizerCanvas({
       inkGroup.visible = activeEffect === 'ink-water';
       neuralGroup.visible = activeEffect === 'dendrogram';
       rainbowGroup.visible = activeEffect === 'rainbow-waveforms';
+      circularGroup.visible = activeEffect === 'circular-rgb';
 
-      const is2D = activeEffect === 'oscilloscope' || activeEffect === 'dendrogram';
+      const is2D =
+        activeEffect === 'oscilloscope' ||
+        activeEffect === 'dendrogram' ||
+        activeEffect === 'circular-rgb';
       controls.enabled = interactive && !is2D;
 
       if (!is2D) {
@@ -1103,18 +1267,28 @@ export function VisualizerCanvas({
       }
 
       // -----------------------------------------------------------------------
-      // EFFECT 1: 3D FERROFLUID (Unified Rest Hedgehog -> Played Liquid Spire)
+      // EFFECT 1: 3D FERROFLUID (Rest Rosensweig Cluster -> Free Waveform Liquid)
       // -----------------------------------------------------------------------
       if (activeEffect === 'iron-slime') {
-        const rawEnergy = audio.rms + audio.bass * 0.6 + audio.mid * 0.4 + audio.treble * 0.3;
-        const isAudioActive = audioEngine.isPlaying() || rawEnergy > 0.008;
         const ferroTarget = isAudioActive ? 1.0 : 0.0;
-        ferroActive = THREE.MathUtils.damp(ferroActive, ferroTarget, isAudioActive ? 3.2 : 2.2, delta);
+        ferroActive = THREE.MathUtils.damp(ferroActive, ferroTarget, isAudioActive ? 4.2 : 2.5, delta);
 
-        const spikeDamp = 1 - Math.exp(-10 * delta);
+        const timeData = audio.time;
+        const timeLen = timeData.length;
+        const waveDamp = 1 - Math.exp(-22 * delta);
+        for (let i = 0; i < WAVE_TAPS; i++) {
+          const tIdx = Math.min(timeLen - 1, Math.floor((i / WAVE_TAPS) * timeLen));
+          const rawWave = isAudioActive ? ((timeData[tIdx] - 128) / 128) * sens : 0;
+          waveSamples[i] = THREE.MathUtils.lerp(waveSamples[i], Math.max(-1.6, Math.min(1.6, rawWave)), waveDamp);
+        }
+
+        const spikeDamp = 1 - Math.exp(-16 * delta);
         for (let i = 0; i < SPIKE_COUNT; i++) {
-          const binIdx = Math.min(255, Math.floor((i / SPIKE_COUNT) * 140) + 2);
-          const targetSpike = isAudioActive ? (audio.freq[binIdx] / 255) * sens : 0;
+          const binIdx = Math.min(255, Math.floor((i / SPIKE_COUNT) * 165) + 1);
+          const waveTap = waveSamples[i % WAVE_TAPS];
+          const targetSpike = isAudioActive
+            ? ((audio.freq[binIdx] / 255) * 0.78 + Math.abs(waveTap) * 0.55) * sens
+            : 0;
           spikeAudio[i] = THREE.MathUtils.lerp(spikeAudio[i], targetSpike, spikeDamp);
         }
 
@@ -1123,18 +1297,22 @@ export function VisualizerCanvas({
         ferroUniforms.uBass.value = smoothBass;
         ferroUniforms.uMid.value = smoothMid;
         ferroUniforms.uTreble.value = smoothTreble;
+        ferroUniforms.uRms.value = smoothRms;
+        ferroUniforms.uTransient.value = smoothTransient;
         ferroUniforms.uComplexity.value = p.complexity;
 
-        ferroMesh.position.y = THREE.MathUtils.lerp(-0.18, -0.34, ferroActive);
-        shadowPlane.scale.setScalar(1.0 + 0.25 * ferroActive);
+        ferroMesh.position.y = THREE.MathUtils.lerp(-0.18, -0.26, ferroActive) + ferroActive * (smoothBass * 0.12);
+        ferroMesh.rotation.x = THREE.MathUtils.lerp(ferroMesh.rotation.x, ferroActive * Math.sin(elapsedTotal * 1.1) * (0.08 + smoothMid * 0.22), 1 - Math.exp(-6 * delta));
+        ferroMesh.rotation.z = THREE.MathUtils.lerp(ferroMesh.rotation.z, ferroActive * Math.cos(elapsedTotal * 0.9) * (0.08 + smoothTreble * 0.22), 1 - Math.exp(-6 * delta));
+        shadowPlane.scale.setScalar(1.0 + 0.22 * ferroActive + smoothBass * 0.14);
 
         // Crisp liquid reflections tinted subtly by user palette
         accentPoint.color.copy(_colorA);
-        accentPoint.intensity = 1.4 + (0.6 + smoothBass * 2.6) * p.glow;
+        accentPoint.intensity = 1.4 + (0.6 + smoothBass * 2.8 + smoothTransient * 1.2) * p.glow;
         rimLight.color.copy(_colorB);
-        rimLight.intensity = 1.9 + smoothTreble * 1.4;
+        rimLight.intensity = 1.9 + smoothTreble * 1.6;
         shadowPlaneMat.opacity = dark ? 0.48 : 0.3;
-        slimeGroup.rotation.y = elapsedTotal * (0.06 + 0.08 * ferroActive);
+        slimeGroup.rotation.y = elapsedTotal * (0.06 + 0.12 * ferroActive);
       }
 
       // -----------------------------------------------------------------------
@@ -1301,44 +1479,94 @@ export function VisualizerCanvas({
         nnPulseMat.blending = dark ? THREE.AdditiveBlending : THREE.NormalBlending;
         nnHaloMat.blending = dark ? THREE.AdditiveBlending : THREE.NormalBlending;
         nnEdgeMat.opacity = dark ? 0.86 : 0.74;
-        nnHaloMat.opacity = dark ? 0.55 + p.glow * 0.28 : 0.35 + p.glow * 0.2;
-        nnHaloMat.size = 0.34 + p.glow * 0.16 + smoothBass * 0.18;
-        nnPulseMat.size = 0.14 + p.glow * 0.07 + smoothMid * 0.08;
+        nnHaloMat.opacity = dark ? 0.56 + p.glow * 0.28 : 0.36 + p.glow * 0.22;
+        nnHaloMat.size = 0.34 + p.glow * 0.16 + smoothBass * 0.22 + smoothTransient * 0.14;
+        nnPulseMat.size = 0.15 + p.glow * 0.08 + smoothMid * 0.1 + smoothTransient * 0.08;
         nnRingMat.opacity = dark ? 0.94 : 0.88;
 
+        // Capture live time-domain audio waveform across the network
+        const timeData = audio.time;
+        const timeLen = timeData.length;
+        const nnWaveDamp = 1 - Math.exp(-20 * delta);
+        for (let i = 0; i < NN_WAVE_TAPS; i++) {
+          const tIdx = Math.min(timeLen - 1, Math.floor((i / NN_WAVE_TAPS) * timeLen));
+          const rawWave = isAudioActive ? ((timeData[tIdx] - 128) / 128) * sens : 0;
+          nnWaveTaps[i] = THREE.MathUtils.lerp(nnWaveTaps[i], Math.max(-1.6, Math.min(1.6, rawWave)), nnWaveDamp);
+        }
+
         const maxLayers = nnLayerSizes.length - 1;
-        const actLerp = 1 - Math.exp(-10 * delta);
+        const actLerp = 1 - Math.exp(-12 * delta);
+        const posLerp = 1 - Math.exp(-14 * delta);
+        const kickDecay = Math.exp(-6.5 * delta);
         const hitDecay = Math.exp(-3.4 * delta);
-        const energyLevel = Math.min(1.0, smoothRms * 1.35 + smoothBass * 0.7 + smoothMid * 0.45);
+        const energyLevel = Math.min(
+          1.25,
+          smoothRms * 1.45 + smoothBass * 0.75 + smoothMid * 0.5 + smoothTransient * 0.55,
+        );
         const activeEdgeLimit = Math.max(
           inputLayerEdgesCount + 40,
-          Math.floor(nnEdgeCount * Math.min(1.0, 0.42 + p.complexity * 0.48)),
+          Math.floor(nnEdgeCount * Math.min(1.0, 0.46 + p.complexity * 0.52)),
         );
 
-        // 1. Update node positions (gentle organic drift + bass breathe) & audio activations
+        // 1. Update nodes with free waveform-driven sway, traveling ripples, & transient expansion
         for (let i = 0; i < nnNodeCount; i++) {
           const n = nnNodes[i];
           const layerU = n.layer / maxLayers;
+          const uNorm = Math.max(0, Math.min(1, n.baseX / 5.6 + 0.5));
+          const vNorm = Math.max(0, Math.min(1, n.baseY / 2.8 + 0.5));
+
+          const waveX = sampleNnWave(uNorm);
+          const waveY = sampleNnWave(vNorm);
           const binEnergy = (audio.freq[n.binIdx] / 255) * sens;
-          const targetAct = Math.min(1.45, binEnergy * 0.9 + smoothBass * (1 - layerU) * 0.28 + 0.08);
+          const targetAct = Math.min(
+            1.55,
+            binEnergy * 0.95 + Math.abs(waveX) * 0.45 + smoothBass * (1 - layerU) * 0.3 + smoothTransient * 0.25 + 0.08,
+          );
           n.activation = THREE.MathUtils.lerp(n.activation, targetAct, actLerp);
           n.signalHit *= hitDecay;
           if (n.signalHit < 0.006) n.signalHit = 0;
+          n.kickX *= kickDecay;
+          n.kickY *= kickDecay;
 
-          const driftX = Math.sin(elapsedTotal * 0.85 + n.phase) * 0.065;
-          const driftY = Math.cos(elapsedTotal * 1.05 + n.phase * 1.3) * 0.075;
-          const radialOut = 1 + smoothBass * 0.06 * (0.4 + n.activation * 0.6);
-          n.x = n.baseX * radialOut + driftX;
-          n.y = n.baseY * radialOut + driftY;
+          // Organic free-flowing waveform undulations & swirl (unshackled from rigid grid)
+          const waveLiftY = waveX * (0.62 + smoothBass * 0.44 + smoothTransient * 0.36);
+          const waveShearX = waveY * (0.28 + smoothMid * 0.34) + waveX * 0.16 * Math.sin(elapsedTotal * 1.6 + n.phase);
+          const swirlFreq = 0.75 + smoothMid * 0.65;
+          const driftX =
+            Math.sin(elapsedTotal * swirlFreq + n.phase + n.baseY * 0.85) * (0.14 + energyLevel * 0.22);
+          const driftY =
+            Math.cos(elapsedTotal * (swirlFreq * 1.15) + n.phase * 1.3 + n.baseX * 0.75) *
+            (0.16 + energyLevel * 0.24);
+          const radialOut = 1 + smoothBass * 0.14 + smoothTransient * 0.16 + n.activation * 0.06;
+
+          const targetX = n.baseX * radialOut + driftX + waveShearX + n.kickX;
+          const targetY = n.baseY * radialOut + driftY + waveLiftY + n.kickY;
+          n.x = THREE.MathUtils.lerp(n.x, targetX, posLerp);
+          n.y = THREE.MathUtils.lerp(n.y, targetY, posLerp);
         }
 
-        // 2. Modulate electric signal movement across connected nodes & trigger hit rings
+        // Update dynamic waveform curvature on each synaptic edge before routing pulses
+        for (let e = 0; e < activeEdgeLimit; e++) {
+          const edge = nnEdges[e];
+          const a = nnNodes[edge.from];
+          const b = nnNodes[edge.to];
+          const midU = Math.max(0, Math.min(1, (a.x + b.x) * 0.5 / 5.6 + 0.5));
+          const edgeWave = sampleNnWave(midU);
+          const prevBoost = edgeSignalBoost[e];
+          const targetBow =
+            Math.sin(elapsedTotal * 2.1 + edge.phase) * (0.07 + smoothMid * 0.16) +
+            edgeWave * (0.28 + smoothBass * 0.2) +
+            prevBoost * 0.14 * Math.sin(edge.phase * 2.3 + elapsedTotal * 4.2);
+          edge.bow = THREE.MathUtils.lerp(edge.bow, targetBow, posLerp);
+        }
+
+        // 2. Modulate electric signal movement across flexing axons & trigger hit rings
         edgeSignalBoost.fill(0);
         const activePulseLimit = Math.max(
-          8,
+          14,
           Math.min(
             nnPulseCount,
-            Math.round(10 + energyLevel * (nnPulseCount - 10) * Math.min(1.15, 0.6 + p.complexity * 0.45)),
+            Math.round(16 + Math.min(1, energyLevel) * (nnPulseCount - 16) * Math.min(1.18, 0.65 + p.complexity * 0.45)),
           ),
         );
         nnPulseGeo.setDrawRange(0, activePulseLimit);
@@ -1346,78 +1574,108 @@ export function VisualizerCanvas({
         for (let i = 0; i < activePulseLimit; i++) {
           const pulse = nnPulses[i];
           if (pulse.edgeIdx >= activeEdgeLimit) {
-            pulse.edgeIdx = i % inputLayerEdgesCount;
+            pulse.edgeIdx = i % activeEdgeLimit;
           }
           const edge = nnEdges[pulse.edgeIdx];
-          const na = nnNodes[edge.from];
-          const nb = nnNodes[edge.to];
+          const srcIdx = pulse.dir === 1 ? edge.from : edge.to;
+          const dstIdx = pulse.dir === 1 ? edge.to : edge.from;
+          const na = nnNodes[srcIdx];
+          const nb = nnNodes[dstIdx];
 
-          // Audio-modulated propagation velocity + rhythmic synaptic surge along the edge
+          const edgeWave = sampleNnWave(Math.max(0, Math.min(1, (na.x + nb.x) * 0.5 / 5.6 + 0.5)));
           const srcFreq = (audio.freq[na.binIdx] / 255) * sens;
           const dstFreq = (audio.freq[nb.binIdx] / 255) * sens;
-          const surgeMod = 0.72 + 0.48 * Math.sin(pulse.t * Math.PI) + 0.25 * Math.sin(elapsedTotal * 4.0 + edge.phase);
+          const surgeMod =
+            0.72 +
+            0.52 * Math.sin(pulse.t * Math.PI) +
+            0.3 * Math.sin(elapsedTotal * 4.4 + edge.phase);
           const velocity =
             pulse.speed *
             p.speed *
             surgeMod *
-            (0.45 + smoothMid * 1.15 + smoothBass * 0.95 + (srcFreq + dstFreq) * 0.65);
+            (0.42 +
+              smoothMid * 1.28 +
+              smoothBass * 1.05 +
+              smoothTransient * 1.35 +
+              Math.abs(edgeWave) * 0.95 +
+              (srcFreq + dstFreq) * 0.68);
 
           pulse.t += delta * velocity;
 
           if (pulse.t >= 1.0) {
-            // Electric signal hits target node nb -> trigger extra circle & excite node
+            // Electric signal hits target node nb -> trigger extra outer circle, excite, & gentle kinetic recoil
             nb.signalHit = 1.0;
-            nb.activation = Math.min(1.5, nb.activation + 0.48 + energyLevel * 0.45);
+            nb.activation = Math.min(1.6, nb.activation + 0.52 + energyLevel * 0.45);
+            const dxKick = nb.x - na.x;
+            const dyKick = nb.y - na.y;
+            const kickLen = Math.hypot(dxKick, dyKick) || 1;
+            const kickMag = 0.045 + energyLevel * 0.085;
+            nb.kickX = Math.max(-0.26, Math.min(0.26, nb.kickX + (dxKick / kickLen) * kickMag));
+            nb.kickY = Math.max(-0.26, Math.min(0.26, nb.kickY + (dyKick / kickLen) * kickMag));
             pulse.t -= 1.0;
 
-            // Route signal onward through nb's outgoing connected synapses, weighted by frequency energy
-            let bestOutIdx = -1;
+            // Route signal freely across connected synapses (forward, lateral, or reverberant echo)
+            let bestLinkIdx = -1;
             let bestScore = -1;
-            for (let k = 0; k < nb.outgoing.length; k++) {
-              const candEdgeIdx = nb.outgoing[k];
-              if (candEdgeIdx >= activeEdgeLimit) continue;
-              const candTarget = nnNodes[nnEdges[candEdgeIdx].to];
+            const reboundBias = 0.35 + smoothTreble * 0.4 + smoothTransient * 0.45;
+            for (let k = 0; k < nb.links.length; k++) {
+              const link = nb.links[k];
+              if (link.edgeIdx >= activeEdgeLimit) continue;
+              const candEdge = nnEdges[link.edgeIdx];
+              const nextNodeIdx = link.dir === 1 ? candEdge.to : candEdge.from;
+              const candTarget = nnNodes[nextNodeIdx];
               const candEnergy = (audio.freq[candTarget.binIdx] / 255) * sens;
-              const jitter = pseudoRand(elapsedTotal * 3.7 + pulse.seed * 17 + k * 5.3) * 0.65;
-              const score = candEnergy + jitter;
+              const isImmediateBounce = link.edgeIdx === pulse.edgeIdx && link.dir === -pulse.dir;
+              const dirBonus = link.dir === 1 ? 0.42 : reboundBias;
+              const jitter = pseudoRand(elapsedTotal * 4.3 + pulse.seed * 19 + k * 7.1) * 0.85;
+              const score = candEnergy + dirBonus + jitter - (isImmediateBounce ? 0.95 : 0);
               if (score > bestScore) {
                 bestScore = score;
-                bestOutIdx = candEdgeIdx;
+                bestLinkIdx = k;
               }
             }
 
-            if (bestOutIdx !== -1) {
-              pulse.edgeIdx = bestOutIdx;
+            if (bestLinkIdx !== -1) {
+              const chosen = nb.links[bestLinkIdx];
+              pulse.edgeIdx = chosen.edgeIdx;
+              pulse.dir = chosen.dir;
             } else {
-              // Reached output layer -> relaunch from the most active input-layer synapse
-              let bestInEdge = i % inputLayerEdgesCount;
-              let bestInEnergy = -1;
-              for (let k = 0; k < inputLayerEdgesCount; k++) {
-                const inNode = nnNodes[nnEdges[k].from];
-                const inEnergy = (audio.freq[inNode.binIdx] / 255) * sens + pseudoRand(elapsedTotal * 2.9 + i + k) * 0.45;
-                if (inEnergy > bestInEnergy) {
-                  bestInEnergy = inEnergy;
-                  bestInEdge = k;
-                }
-              }
-              pulse.edgeIdx = bestInEdge;
-              nnNodes[nnEdges[bestInEdge].from].signalHit = Math.max(nnNodes[nnEdges[bestInEdge].from].signalHit, 0.72);
+              const fallbackEdge = i % Math.max(1, inputLayerEdgesCount);
+              pulse.edgeIdx = fallbackEdge;
+              pulse.dir = 1;
+              nnNodes[nnEdges[fallbackEdge].from].signalHit = Math.max(
+                nnNodes[nnEdges[fallbackEdge].from].signalHit,
+                0.75,
+              );
             }
           }
 
           const curEdgeIdx = pulse.edgeIdx;
           const curEdge = nnEdges[curEdgeIdx];
-          const srcNode = nnNodes[curEdge.from];
-          const dstNode = nnNodes[curEdge.to];
-          edgeSignalBoost[curEdgeIdx] = Math.min(1.4, edgeSignalBoost[curEdgeIdx] + 0.55 + energyLevel * 0.65);
+          const srcNode = nnNodes[pulse.dir === 1 ? curEdge.from : curEdge.to];
+          const dstNode = nnNodes[pulse.dir === 1 ? curEdge.to : curEdge.from];
+          edgeSignalBoost[curEdgeIdx] = Math.min(1.5, edgeSignalBoost[curEdgeIdx] + 0.58 + energyLevel * 0.65);
 
-          // Non-linear surge modulation along the axon path
-          const travelT = Math.min(1, Math.max(0, pulse.t + 0.06 * Math.sin(pulse.t * Math.PI * 2) * (0.4 + smoothBass)));
-          nnPulsePos[i * 3] = THREE.MathUtils.lerp(srcNode.x, dstNode.x, travelT);
-          nnPulsePos[i * 3 + 1] = THREE.MathUtils.lerp(srcNode.y, dstNode.y, travelT);
+          // Follow exact curved axon path with organic surge modulation
+          const travelT = Math.min(
+            1,
+            Math.max(0, pulse.t + 0.055 * Math.sin(pulse.t * Math.PI * 2) * (0.4 + smoothBass)),
+          );
+          const axDx = dstNode.x - srcNode.x;
+          const axDy = dstNode.y - srcNode.y;
+          const axLen = Math.hypot(axDx, axDy) || 1;
+          const perpX = (-axDy / axLen) * curEdge.bow * pulse.dir;
+          const perpY = (axDx / axLen) * curEdge.bow * pulse.dir;
+          const arch = Math.sin(travelT * Math.PI);
+
+          nnPulsePos[i * 3] = THREE.MathUtils.lerp(srcNode.x, dstNode.x, travelT) + perpX * arch;
+          nnPulsePos[i * 3 + 1] = THREE.MathUtils.lerp(srcNode.y, dstNode.y, travelT) + perpY * arch;
           nnPulsePos[i * 3 + 2] = 0.025;
 
-          const pBright = Math.min(1.35, 0.55 + (srcNode.activation + dstNode.activation) * 0.55 + p.glow * 0.3);
+          const pBright = Math.min(
+            1.45,
+            0.55 + (srcNode.activation + dstNode.activation) * 0.55 + p.glow * 0.35 + smoothTransient * 0.25,
+          );
           _colorMix.copy(_colorB).lerp(_colorA, travelT * 0.45);
           nnPulseCol[i * 3] = _colorMix.r * pBright;
           nnPulseCol[i * 3 + 1] = _colorMix.g * pBright;
@@ -1430,8 +1688,8 @@ export function VisualizerCanvas({
         for (let i = 0; i < nnNodeCount; i++) {
           const n = nnNodes[i];
           const layerU = n.layer / maxLayers;
-          const hitBoost = n.signalHit * 0.45;
-          const coreScale = n.baseScale * (0.82 + n.activation * 0.95 + hitBoost + smoothBass * 0.2);
+          const hitBoost = n.signalHit * 0.5;
+          const coreScale = n.baseScale * (0.82 + n.activation * 0.98 + hitBoost + smoothBass * 0.24);
 
           _v1.set(n.x, n.y, 0.03);
           _quat.identity();
@@ -1442,7 +1700,7 @@ export function VisualizerCanvas({
           // Extra outer circle ONLY appears when an electric signal hits the node
           if (n.signalHit > 0.008) {
             const hitProgress = 1.0 - n.signalHit;
-            const ringScale = n.baseScale * (1.02 + hitProgress * 1.45 + smoothBass * 0.22);
+            const ringScale = n.baseScale * (1.04 + hitProgress * 1.55 + smoothBass * 0.24);
             _v1.set(n.x, n.y, 0.02);
             _scale.set(ringScale, ringScale, 1);
             _mat4.compose(_v1, _quat, _scale);
@@ -1468,7 +1726,7 @@ export function VisualizerCanvas({
           nnHaloPos[i * 3 + 1] = n.y;
           nnHaloPos[i * 3 + 2] = 0.01;
 
-          const haloGain = Math.min(1.25, 0.16 + (n.activation * 0.7 + n.signalHit * 0.55) * (0.75 + p.glow * 0.35));
+          const haloGain = Math.min(1.3, 0.16 + (n.activation * 0.72 + n.signalHit * 0.58) * (0.75 + p.glow * 0.35));
           _colorMix.copy(_colorA).lerp(_colorB, Math.min(1, n.activation * 0.65 + n.signalHit * 0.45));
           nnHaloCol[i * 3] = _colorMix.r * haloGain;
           nnHaloCol[i * 3 + 1] = _colorMix.g * haloGain;
@@ -1482,36 +1740,55 @@ export function VisualizerCanvas({
         nnHaloGeo.attributes.position.needsUpdate = true;
         nnHaloGeo.attributes.color.needsUpdate = true;
 
-        // 4. Update synaptic connections (lit by node activation + active passing signal current)
-        nnEdgeGeo.setDrawRange(0, activeEdgeLimit * 2);
+        // 4. Update flexing curved synaptic connections
+        nnEdgeGeo.setDrawRange(0, activeEdgeLimit * NN_EDGE_SEGS * 2);
+        const dimScale = dark ? 1.0 : 0.78;
 
         for (let e = 0; e < activeEdgeLimit; e++) {
           const edge = nnEdges[e];
           const a = nnNodes[edge.from];
           const b = nnNodes[edge.to];
-          const vIdx = e * 6;
           const sigBoost = edgeSignalBoost[e];
 
-          nnEdgePos[vIdx] = a.x;
-          nnEdgePos[vIdx + 1] = a.y;
-          nnEdgePos[vIdx + 2] = 0;
-          nnEdgePos[vIdx + 3] = b.x;
-          nnEdgePos[vIdx + 4] = b.y;
-          nnEdgePos[vIdx + 5] = 0;
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const len = Math.hypot(dx, dy) || 1;
+          const nx = (-dy / len) * edge.bow;
+          const ny = (dx / len) * edge.bow;
 
-          const excA = Math.min(1.25, (0.12 + a.activation * 0.65 + sigBoost * 0.72) * edge.weight);
-          const excB = Math.min(1.25, (0.12 + b.activation * 0.65 + sigBoost * 0.72) * edge.weight);
-          const dimScale = dark ? 1.0 : 0.78;
+          const excA = Math.min(1.3, (0.12 + a.activation * 0.65 + sigBoost * 0.75) * edge.weight);
+          const excB = Math.min(1.3, (0.12 + b.activation * 0.65 + sigBoost * 0.75) * edge.weight);
+          const mixA = Math.min(1, a.activation * 0.55 + sigBoost * 0.45);
+          const mixB = Math.min(1, b.activation * 0.55 + sigBoost * 0.45);
 
-          _colorMix.copy(_colorA).lerp(_colorB, Math.min(1, a.activation * 0.55 + sigBoost * 0.45));
-          nnEdgeCol[vIdx] = _colorMix.r * excA * dimScale;
-          nnEdgeCol[vIdx + 1] = _colorMix.g * excA * dimScale;
-          nnEdgeCol[vIdx + 2] = _colorMix.b * excA * dimScale;
+          const baseOff = e * NN_EDGE_SEGS * 6;
+          for (let s = 0; s < NN_EDGE_SEGS; s++) {
+            const u0 = s / NN_EDGE_SEGS;
+            const u1 = (s + 1) / NN_EDGE_SEGS;
+            const arch0 = Math.sin(u0 * Math.PI);
+            const arch1 = Math.sin(u1 * Math.PI);
+            const vIdx = baseOff + s * 6;
 
-          _colorMix.copy(_colorA).lerp(_colorB, Math.min(1, b.activation * 0.55 + sigBoost * 0.45));
-          nnEdgeCol[vIdx + 3] = _colorMix.r * excB * dimScale;
-          nnEdgeCol[vIdx + 4] = _colorMix.g * excB * dimScale;
-          nnEdgeCol[vIdx + 5] = _colorMix.b * excB * dimScale;
+            nnEdgePos[vIdx] = THREE.MathUtils.lerp(a.x, b.x, u0) + nx * arch0;
+            nnEdgePos[vIdx + 1] = THREE.MathUtils.lerp(a.y, b.y, u0) + ny * arch0;
+            nnEdgePos[vIdx + 2] = 0;
+
+            nnEdgePos[vIdx + 3] = THREE.MathUtils.lerp(a.x, b.x, u1) + nx * arch1;
+            nnEdgePos[vIdx + 4] = THREE.MathUtils.lerp(a.y, b.y, u1) + ny * arch1;
+            nnEdgePos[vIdx + 5] = 0;
+
+            const exc0 = THREE.MathUtils.lerp(excA, excB, u0);
+            _colorMix.copy(_colorA).lerp(_colorB, THREE.MathUtils.lerp(mixA, mixB, u0));
+            nnEdgeCol[vIdx] = _colorMix.r * exc0 * dimScale;
+            nnEdgeCol[vIdx + 1] = _colorMix.g * exc0 * dimScale;
+            nnEdgeCol[vIdx + 2] = _colorMix.b * exc0 * dimScale;
+
+            const exc1 = THREE.MathUtils.lerp(excA, excB, u1);
+            _colorMix.copy(_colorA).lerp(_colorB, THREE.MathUtils.lerp(mixA, mixB, u1));
+            nnEdgeCol[vIdx + 3] = _colorMix.r * exc1 * dimScale;
+            nnEdgeCol[vIdx + 4] = _colorMix.g * exc1 * dimScale;
+            nnEdgeCol[vIdx + 5] = _colorMix.b * exc1 * dimScale;
+          }
         }
         nnEdgeGeo.attributes.position.needsUpdate = true;
         nnEdgeGeo.attributes.color.needsUpdate = true;
@@ -1521,10 +1798,10 @@ export function VisualizerCanvas({
       // EFFECT 5: 3D RAINBOW WAVEFORMS (Undulating Quad-Wireframe Wave Terrain)
       // -----------------------------------------------------------------------
       else if (activeEffect === 'rainbow-waveforms') {
-        rainbowOccludeMat.color.setHex(bgHex);
+        rainbowWireMat.blending = dark ? THREE.AdditiveBlending : THREE.NormalBlending;
         rainbowWire2Mat.blending = dark ? THREE.AdditiveBlending : THREE.NormalBlending;
         rainbowCrestMat.blending = dark ? THREE.AdditiveBlending : THREE.NormalBlending;
-        rainbowWireMat.opacity = dark ? 0.92 : 0.85;
+        rainbowWireMat.opacity = dark ? 0.82 : 0.86;
         rainbowWire2Mat.opacity = Math.min(0.95, (dark ? 0.58 : 0.68) + p.glow * 0.22);
 
         // Smooth spatial FFT smoothing across X columns
@@ -1634,6 +1911,81 @@ export function VisualizerCanvas({
         rainbowCrestGeo.attributes.color.needsUpdate = true;
       }
 
+      // -----------------------------------------------------------------------
+      // EFFECT 6: 2D CIRCULAR RGB SPECTRUM (Glowing Radial Capsule Ring)
+      // -----------------------------------------------------------------------
+      else if (activeEffect === 'circular-rgb') {
+        circBarMat.blending = dark ? THREE.AdditiveBlending : THREE.NormalBlending;
+        circBarMat.uniforms.uGlow.value = p.glow;
+        circBarMat.uniforms.uIsDark.value = dark ? 1.0 : 0.0;
+
+        if (isAudioActive) {
+          const rotPhase = elapsedTotal * 0.055;
+          const lobes = Math.max(2, Math.min(5, Math.round(1.8 + p.complexity * 1.8)));
+          const timeLen = audio.time.length;
+          for (let i = 0; i < CIRC_BARS; i++) {
+            const u = (i / CIRC_BARS + rotPhase) % 1.0;
+            const folded = Math.abs(((u * lobes) % 2) - 1);
+            const binIdx = Math.min(200, 1 + Math.floor(Math.pow(folded, 1.35) * 145));
+            const fVal = (audio.freq[binIdx] / 255) * sens;
+            const tIdx = Math.floor(u * timeLen) % timeLen;
+            const waveTap = Math.abs((audio.time[tIdx] - 128) / 128) * sens;
+            const raw = Math.max(0, fVal * 0.88 + waveTap * 0.36 - 0.035);
+            circScratch[i] = Math.min(1.45, Math.pow(raw, 1.32));
+          }
+          // 2 passes of circular neighbor smoothing so radial bursts curve into graceful fans
+          for (let pass = 0; pass < 2; pass++) {
+            for (let i = 0; i < CIRC_BARS; i++) {
+              const prev = circScratch[(i - 1 + CIRC_BARS) % CIRC_BARS];
+              const next = circScratch[(i + 1) % CIRC_BARS];
+              const cur = circScratch[i];
+              circBarSpecs[i * 4] = prev * 0.24 + cur * 0.52 + next * 0.24;
+            }
+            for (let i = 0; i < CIRC_BARS; i++) {
+              circScratch[i] = circBarSpecs[i * 4];
+            }
+          }
+        } else {
+          circScratch.fill(0);
+        }
+
+        const attackAlpha = 1 - Math.exp(-22 * delta);
+        const decayAlpha = 1 - Math.exp(-9.5 * delta);
+        const baseRadius = 0.96 + smoothBass * 0.075 + smoothTransient * 0.045;
+        const marginPad = CIRC_QUAD_W;
+
+        for (let i = 0; i < CIRC_BARS; i++) {
+          const target = circScratch[i];
+          const cur = circBarValues[i];
+          const alpha = target > cur ? attackAlpha : decayAlpha;
+          const val = THREE.MathUtils.lerp(cur, target, alpha);
+          circBarValues[i] = val;
+
+          const theta = (i / CIRC_BARS) * Math.PI * 2;
+          const barLen = Math.min(1.06, val * 0.84);
+          const halfLen = barLen * 0.5;
+          const quadH = halfLen * 2 + marginPad;
+          const centerR = baseRadius + halfLen;
+
+          _v1.set(Math.cos(theta) * centerR, Math.sin(theta) * centerR, 0);
+          _quat.setFromAxisAngle(_zAxis, theta - Math.PI / 2);
+          _scale.set(CIRC_QUAD_W, quadH, 1);
+          _mat4.compose(_v1, _quat, _scale);
+          circInstanced.setMatrixAt(i, _mat4);
+
+          const distFromTop = Math.abs(Math.atan2(Math.cos(theta), Math.sin(theta)));
+          const hue = (0.58 + (distFromTop / Math.PI) * 0.94 + elapsedTotal * 0.022) % 1.0;
+
+          const sOff = i * 4;
+          circBarSpecs[sOff] = halfLen;
+          circBarSpecs[sOff + 1] = hue;
+          circBarSpecs[sOff + 2] = Math.min(1.2, val);
+          circBarSpecs[sOff + 3] = quadH;
+        }
+        circInstanced.instanceMatrix.needsUpdate = true;
+        circBarSpecAttr.needsUpdate = true;
+      }
+
       renderer.render(scene, is2D ? orthoCamera : perspCamera);
 
       if (isSoftwareGl) {
@@ -1643,10 +1995,20 @@ export function VisualizerCanvas({
       }
     };
 
-    tick();
+    resumeLoopRef.current = () => {
+      if (disposed || loopRunning || !activeRef.current) return;
+      handleResize();
+      clock.getDelta(); // reset stale elapsed delta while paused
+      tick();
+    };
+
+    if (activeRef.current) {
+      tick();
+    }
 
     return () => {
       disposed = true;
+      resumeLoopRef.current = null;
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       resizeObserver.disconnect();
@@ -1694,12 +2056,13 @@ export function VisualizerCanvas({
 
       rainbowWireGeo.dispose();
       rainbowWireMat.dispose();
-      rainbowOccludeGeo.dispose();
-      rainbowOccludeMat.dispose();
       rainbowWire2Geo.dispose();
       rainbowWire2Mat.dispose();
       rainbowCrestGeo.dispose();
       rainbowCrestMat.dispose();
+
+      circQuadGeo.dispose();
+      circBarMat.dispose();
 
       softTex.dispose();
       envTex.dispose();

@@ -345,6 +345,23 @@ export const BUILT_IN_VISUALIZER_PRESETS: VisualizerPreset[] = [
       zoom: 1.0,
     },
   },
+  {
+    id: 'preset-circular-rgb-default',
+    name: 'Circular RGB Halo',
+    effect: 'circular-rgb',
+    isBuiltIn: true,
+    params: {
+      sensitivity: 1.25,
+      smoothing: 0.76,
+      speed: 1.0,
+      complexity: 1.0,
+      glow: 1.0,
+      primaryColor: '#F43F5E',
+      secondaryColor: '#38BDF8',
+      autoOrbit: false,
+      zoom: 1.0,
+    },
+  },
 ];
 
 export function synthesizeSamplerPads(audioCtx: AudioContext): Array<{

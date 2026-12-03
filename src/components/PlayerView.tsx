@@ -1,6 +1,5 @@
 import {
   FolderPlus,
-  Image as ImageIcon,
   ListMusic,
   Pause,
   Play,
@@ -10,23 +9,31 @@ import {
   Shuffle,
   SkipBack,
   SkipForward,
-  Sparkles,
   Upload,
   Volume2,
   VolumeX,
 } from 'lucide-react';
 import { useState } from 'react';
-import type { Playlist, RepeatMode, Track, VisualizerEffectId, VisualizerParams } from '../types/music';
+import type {
+  Playlist,
+  RepeatMode,
+  Track,
+  VisualizerEffectId,
+  VisualizerParams,
+  VisualizerPreset,
+} from '../types/music';
 import { CoverArtwork } from './CoverArtwork';
 import { LyricsPanel } from './LyricsPanel';
-import { VisualizerCanvas } from './VisualizerCanvas';
+import { VisualizerPanel } from './VisualizerPanel';
 
 interface PlayerViewProps {
   isDark: boolean;
+  isActiveTab: boolean;
   tracks: Track[];
   playlists: Playlist[];
   activeTrack: Track | null;
   activePlaylistId: string | null;
+  queueFilter: string;
   isPlaying: boolean;
   currentTime: number;
   duration: number;
@@ -37,7 +44,11 @@ interface PlayerViewProps {
   coverLoadingId: string | null;
   activeEffect: VisualizerEffectId;
   activeParams: VisualizerParams;
+  presets: VisualizerPreset[];
+  selectedPresetId: string;
+  vizControlsOpen: boolean;
   onSelectTrack: (trackId: string, playlistId?: string | null) => void;
+  onChangeQueueFilter: (filter: string) => void;
   onTogglePlay: () => void;
   onPrev: () => void;
   onNext: () => void;
@@ -51,7 +62,12 @@ interface PlayerViewProps {
   onAddTrackToPlaylist: (playlistId: string, trackId: string) => void;
   onTriggerUploadFiles: () => void;
   onTriggerUploadFolder: () => void;
-  onOpenVisualizer: () => void;
+  onToggleVizControls: () => void;
+  onSelectEffect: (effect: VisualizerEffectId) => void;
+  onUpdateParams: (patch: Partial<VisualizerParams>) => void;
+  onApplyPreset: (preset: VisualizerPreset) => void;
+  onSavePreset: (name: string) => void;
+  onDeletePreset: (id: string) => void;
 }
 
 function formatTime(sec: number): string {
@@ -63,10 +79,12 @@ function formatTime(sec: number): string {
 
 export function PlayerView({
   isDark,
+  isActiveTab,
   tracks,
   playlists,
   activeTrack,
   activePlaylistId,
+  queueFilter,
   isPlaying,
   currentTime,
   duration,
@@ -77,7 +95,11 @@ export function PlayerView({
   coverLoadingId,
   activeEffect,
   activeParams,
+  presets,
+  selectedPresetId,
+  vizControlsOpen,
   onSelectTrack,
+  onChangeQueueFilter,
   onTogglePlay,
   onPrev,
   onNext,
@@ -91,76 +113,48 @@ export function PlayerView({
   onAddTrackToPlaylist,
   onTriggerUploadFiles,
   onTriggerUploadFolder,
-  onOpenVisualizer,
+  onToggleVizControls,
+  onSelectEffect,
+  onUpdateParams,
+  onApplyPreset,
+  onSavePreset,
+  onDeletePreset,
 }: PlayerViewProps) {
-  const [stageMode, setStageMode] = useState<'artwork' | 'visualizer'>('artwork');
-  const [queueFilter, setQueueFilter] = useState<string>('all');
   const [playlistMenuTrackId, setPlaylistMenuTrackId] = useState<string | null>(null);
 
-  const visibleTracks =
-    queueFilter === 'all'
-      ? tracks
-      : (() => {
-          const pl = playlists.find((p) => p.id === queueFilter);
-          if (!pl) return tracks;
-          const map = new Map(tracks.map((t) => [t.id, t]));
-          return pl.trackIds.map((id) => map.get(id)).filter((t): t is Track => Boolean(t));
-        })();
+  const activePlaylist = activePlaylistId
+    ? playlists.find((p) => p.id === activePlaylistId) || null
+    : null;
+
+  const selectedQueuePlaylist =
+    queueFilter !== 'all' ? playlists.find((p) => p.id === queueFilter) || null : null;
+
+  const visibleTracks = selectedQueuePlaylist
+    ? (() => {
+        const map = new Map(tracks.map((t) => [t.id, t]));
+        return selectedQueuePlaylist.trackIds
+          .map((id) => map.get(id))
+          .filter((t): t is Track => Boolean(t));
+      })()
+    : tracks;
 
   const progress = duration > 0 ? Math.min(1, currentTime / duration) : 0;
 
   return (
     <div className="h-full overflow-y-auto lg:overflow-hidden thin-scroll">
-      <div className="max-w-[1380px] mx-auto px-3 sm:px-6 py-4 sm:py-5 flex flex-col lg:h-full lg:grid lg:grid-cols-[1fr_380px] lg:grid-rows-[auto_minmax(0,1fr)] gap-4 sm:gap-5">
+      <div className="max-w-[1440px] mx-auto px-3 sm:px-6 py-4 sm:py-5 flex flex-col md:grid md:grid-cols-2 lg:grid-cols-[1fr_410px] xl:grid-cols-[1fr_440px] lg:grid-rows-[auto_minmax(0,1fr)] lg:h-full gap-4 sm:gap-5">
         {/* 1. Hero Now-Playing Card (Main Player Block) */}
-        <div className="order-1 lg:order-none lg:col-start-1 lg:row-start-1 rounded-xl border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#111319] p-4 sm:p-5 flex flex-col gap-4 sm:gap-5 shrink-0">
+        <div className="order-1 md:col-span-2 lg:col-span-1 lg:col-start-1 lg:row-start-1 rounded-xl border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#111319] p-4 sm:p-5 flex flex-col gap-4 sm:gap-5 shrink-0">
           <div className="flex flex-col md:flex-row gap-4 sm:gap-6 items-stretch">
-              {/* Stage Visual: Cover Art or Embedded Live Visualizer */}
-              <div className="relative w-52 sm:w-60 md:w-60 lg:w-72 mx-auto md:mx-0 aspect-square shrink-0 rounded-xl overflow-hidden bg-neutral-100 dark:bg-[#090A0D] border border-neutral-200 dark:border-white/10">
-              {stageMode === 'visualizer' ? (
-                <VisualizerCanvas
-                  effect={activeEffect}
-                  params={activeParams}
-                  isDark={isDark}
-                  interactive={false}
-                />
-              ) : (
-                <CoverArtwork
-                  coverUrl={activeTrack?.coverUrl || null}
-                  title={activeTrack?.title || 'Djukebox'}
-                  artist={activeTrack?.artist}
-                  sizeClass="w-full h-full"
-                  roundedClass="rounded-none"
-                />
-              )}
-
-              {/* Subtle Stage Switcher */}
-              <div className="absolute bottom-2.5 right-2.5 flex items-center gap-1 p-1 rounded-lg bg-white/90 dark:bg-[#12141A]/90 border border-neutral-200 dark:border-white/10 shadow-sm">
-                <button
-                  type="button"
-                  onClick={() => setStageMode('artwork')}
-                  title="Show cover art"
-                  className={`p-1.5 rounded-md transition-colors ${
-                    stageMode === 'artwork'
-                      ? 'bg-[#E05A2B] text-white'
-                      : 'text-neutral-600 dark:text-neutral-300 hover:text-neutral-950 dark:hover:text-white'
-                  }`}
-                >
-                  <ImageIcon className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setStageMode('visualizer')}
-                  title="Show live visualizer"
-                  className={`p-1.5 rounded-md transition-colors ${
-                    stageMode === 'visualizer'
-                      ? 'bg-[#E05A2B] text-white'
-                      : 'text-neutral-600 dark:text-neutral-300 hover:text-neutral-950 dark:hover:text-white'
-                  }`}
-                >
-                  <Sparkles className="w-3.5 h-3.5" />
-                </button>
-              </div>
+            {/* Pure Cover Art Box (Detached from Visualizer) */}
+            <div className="relative w-52 sm:w-60 md:w-56 lg:w-64 mx-auto md:mx-0 aspect-square shrink-0 rounded-xl overflow-hidden bg-neutral-100 dark:bg-[#090A0D] border border-neutral-200 dark:border-white/10">
+              <CoverArtwork
+                coverUrl={activeTrack?.coverUrl || null}
+                title={activeTrack?.title || 'Djukebox'}
+                artist={activeTrack?.artist}
+                sizeClass="w-full h-full"
+                roundedClass="rounded-none"
+              />
             </div>
 
             {/* Track Info & Scrubber */}
@@ -191,7 +185,7 @@ export function PlayerView({
                   )}
                 </div>
 
-                {/* Unboxed metadata row */}
+                {/* Metadata row */}
                 {activeTrack && (
                   <div className="flex flex-wrap items-center gap-2 text-xs text-neutral-500 dark:text-neutral-400 mt-2.5">
                     {activeTrack.album && <span>{activeTrack.album}</span>}
@@ -199,16 +193,12 @@ export function PlayerView({
                     <span className="font-mono tabular-nums">{activeTrack.bpm} BPM</span>
                     <span aria-hidden="true">·</span>
                     <span className="capitalize">Artwork: {activeTrack.coverSource}</span>
-                    {stageMode === 'visualizer' && (
+                    {activePlaylist && (
                       <>
                         <span aria-hidden="true">·</span>
-                        <button
-                          type="button"
-                          onClick={onOpenVisualizer}
-                          className="text-[#E05A2B] hover:underline font-medium"
-                        >
-                          Open Full Visualizer
-                        </button>
+                        <span className="text-[#E05A2B] font-medium truncate max-w-[180px]">
+                          Playlist: {activePlaylist.name}
+                        </span>
                       </>
                     )}
                   </div>
@@ -240,9 +230,7 @@ export function PlayerView({
                         className="flex-1 rounded-full transition-colors"
                         style={{
                           height: `${Math.max(16, pk * 84)}%`,
-                          backgroundColor: played
-                            ? '#E05A2B'
-                            : 'rgba(130, 138, 155, 0.35)',
+                          backgroundColor: played ? '#E05A2B' : 'rgba(130, 138, 155, 0.35)',
                         }}
                       />
                     );
@@ -328,7 +316,11 @@ export function PlayerView({
                     title={volume === 0 ? 'Unmute' : 'Mute'}
                     className="p-1.5 text-neutral-500 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-white"
                   >
-                    {volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                    {volume === 0 ? (
+                      <VolumeX className="w-4 h-4" />
+                    ) : (
+                      <Volume2 className="w-4 h-4" />
+                    )}
                   </button>
                   <input
                     type="range"
@@ -346,17 +338,60 @@ export function PlayerView({
           </div>
         </div>
 
-        {/* 3. Library & Queue List (Third on mobile/tablet; bottom-left on desktop) */}
-        <div className="order-3 lg:order-none lg:col-start-1 lg:row-start-2 h-[340px] sm:h-[380px] lg:h-full lg:min-h-0 rounded-xl border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#111319] p-4 flex flex-col overflow-hidden">
+        {/* 2. Lyrics & Visualization Pair:
+             - Mobile (< md): Lyrics then Viz directly below Main Player
+             - Tablet (md..lg): Lyrics & Viz side-by-side right below Main Player
+             - Desktop (>= lg): Right column stacked vertically (Lyrics top, Viz below) */}
+        <div className="order-2 md:col-span-2 lg:col-span-1 lg:col-start-2 lg:row-start-1 lg:row-span-2 flex flex-col md:grid md:grid-cols-2 lg:flex lg:flex-col gap-4 sm:gap-5 lg:h-full lg:min-h-0">
+          {/* Dynamic Synced Lyrics */}
+          <aside className="h-[380px] sm:h-[400px] md:h-[400px] lg:h-auto lg:flex-1 lg:min-h-0 rounded-xl border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#111319] p-4 sm:p-5 flex flex-col overflow-hidden">
+            <LyricsPanel
+              track={activeTrack}
+              currentTime={currentTime}
+              duration={duration}
+              isPlaying={isPlaying}
+              loading={lyricsLoading}
+              onSeek={onSeek}
+              onSearchLyrics={onSearchLyrics}
+              onAdjustOffset={onAdjustLyricsOffset}
+            />
+          </aside>
+
+          {/* Detached Audio Visualizer Box with Optional In-Box Controls */}
+          <section className="h-[340px] sm:h-[380px] md:h-[400px] lg:h-auto lg:flex-1 lg:min-h-0 rounded-xl border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#111319] flex flex-col overflow-hidden">
+            <VisualizerPanel
+              isDark={isDark}
+              isActiveTab={isActiveTab}
+              activeEffect={activeEffect}
+              activeParams={activeParams}
+              presets={presets}
+              selectedPresetId={selectedPresetId}
+              controlsOpen={vizControlsOpen}
+              onToggleControls={onToggleVizControls}
+              onSelectEffect={onSelectEffect}
+              onUpdateParams={onUpdateParams}
+              onApplyPreset={onApplyPreset}
+              onSavePreset={onSavePreset}
+              onDeletePreset={onDeletePreset}
+            />
+          </section>
+        </div>
+
+        {/* 3. Up Next & Active Playlist / Library Queue */}
+        <div className="order-3 md:col-span-2 lg:col-span-1 lg:col-start-1 lg:row-start-2 h-[340px] sm:h-[380px] lg:h-full lg:min-h-0 rounded-xl border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#111319] p-4 flex flex-col overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-neutral-200 dark:border-white/10 shrink-0">
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5 min-w-0">
               <h2 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100 flex items-center gap-2">
-                <ListMusic className="w-4 h-4 text-[#E05A2B]" />
-                <span>Up Next & Local Library</span>
+                <ListMusic className="w-4 h-4 text-[#E05A2B] shrink-0" />
+                <span className="truncate">
+                  {selectedQueuePlaylist
+                    ? `Up Next · ${selectedQueuePlaylist.name}`
+                    : 'Up Next & Local Library'}
+                </span>
               </h2>
               <select
-                value={queueFilter}
-                onChange={(e) => setQueueFilter(e.target.value)}
+                value={selectedQueuePlaylist ? selectedQueuePlaylist.id : 'all'}
+                onChange={(e) => onChangeQueueFilter(e.target.value)}
                 aria-label="Filter queue by playlist"
                 className="px-2.5 py-1 text-xs rounded-md bg-neutral-100 dark:bg-white/5 border border-neutral-200 dark:border-white/10 text-neutral-800 dark:text-neutral-200 focus:outline-none focus:border-[#E05A2B]"
               >
@@ -366,9 +401,20 @@ export function PlayerView({
                 {playlists.map((pl) => (
                   <option key={pl.id} value={pl.id} className="bg-white dark:bg-[#14161D]">
                     {pl.name} ({pl.trackIds.length})
+                    {activePlaylistId === pl.id ? ' · Active' : ''}
                   </option>
                 ))}
               </select>
+
+              {activePlaylist && queueFilter !== activePlaylist.id && (
+                <button
+                  type="button"
+                  onClick={() => onChangeQueueFilter(activePlaylist.id)}
+                  className="text-[11px] font-medium text-[#E05A2B] hover:underline whitespace-nowrap"
+                >
+                  Show active playlist
+                </button>
+              )}
             </div>
 
             <div className="flex items-center gap-2">
@@ -392,105 +438,108 @@ export function PlayerView({
           </div>
 
           <div className="flex-1 overflow-y-auto thin-scroll mt-2 divide-y divide-neutral-200/70 dark:divide-white/5">
-            {visibleTracks.map((tr, idx) => {
-              const current = activeTrack?.id === tr.id;
-              return (
-                <div
-                  key={`${tr.id}-${idx}`}
-                  className={`flex items-center justify-between gap-3 py-2 px-2 rounded-lg transition-colors ${
-                    current
-                      ? 'bg-[#E05A2B]/8 dark:bg-[#E05A2B]/12'
-                      : 'hover:bg-neutral-50 dark:hover:bg-white/[0.03]'
-                  }`}
-                >
+            {visibleTracks.length === 0 ? (
+              <div className="h-full min-h-[160px] flex flex-col items-center justify-center text-center px-4">
+                <p className="text-xs font-medium text-neutral-600 dark:text-neutral-300">
+                  {selectedQueuePlaylist
+                    ? `"${selectedQueuePlaylist.name}" has no tracks yet.`
+                    : 'No tracks in library yet.'}
+                </p>
+                {selectedQueuePlaylist && (
                   <button
                     type="button"
-                    onClick={() =>
-                      onSelectTrack(tr.id, queueFilter === 'all' ? null : queueFilter)
-                    }
-                    className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                    onClick={() => onChangeQueueFilter('all')}
+                    className="mt-2 text-xs font-medium text-[#E05A2B] hover:underline"
                   >
-                    <span className="w-5 text-right text-xs font-mono tabular-nums text-neutral-400 shrink-0">
-                      {idx + 1}
-                    </span>
-                    <CoverArtwork
-                      coverUrl={tr.coverUrl}
-                      title={tr.title}
-                      artist={tr.artist}
-                      sizeClass="w-9 h-9"
-                      roundedClass="rounded-md"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div
-                        className={`text-sm font-medium truncate ${
-                          current ? 'text-[#E05A2B]' : 'text-neutral-900 dark:text-neutral-100'
-                        }`}
-                      >
-                        {tr.title}
-                      </div>
-                      <div className="text-xs text-neutral-500 dark:text-neutral-400 truncate">
-                        {tr.artist}
-                        {tr.album ? ` · ${tr.album}` : ''}
-                      </div>
-                    </div>
+                    Browse All Tracks
                   </button>
-
-                  <div className="flex items-center gap-2 shrink-0 relative">
-                    {playlists.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setPlaylistMenuTrackId(
-                            playlistMenuTrackId === tr.id ? null : tr.id,
-                          )
-                        }
-                        className="px-2 py-1 text-[11px] font-medium rounded border border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300 hover:border-[#E05A2B] hover:text-[#E05A2B]"
-                      >
-                        + Playlist
-                      </button>
-                    )}
-
-                    {playlistMenuTrackId === tr.id && (
-                      <div className="absolute right-12 top-7 z-30 w-44 rounded-lg bg-white dark:bg-[#181B24] border border-neutral-200 dark:border-white/15 shadow-lg py-1">
-                        {playlists.map((pl) => (
-                          <button
-                            key={pl.id}
-                            type="button"
-                            onClick={() => {
-                              onAddTrackToPlaylist(pl.id, tr.id);
-                              setPlaylistMenuTrackId(null);
-                            }}
-                            className="w-full text-left px-3 py-1.5 text-xs text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/10 truncate"
-                          >
-                            {pl.name}
-                          </button>
-                        ))}
+                )}
+              </div>
+            ) : (
+              visibleTracks.map((tr, idx) => {
+                const current = activeTrack?.id === tr.id;
+                return (
+                  <div
+                    key={`${tr.id}-${idx}`}
+                    className={`flex items-center justify-between gap-3 py-2 px-2 rounded-lg transition-colors ${
+                      current
+                        ? 'bg-[#E05A2B]/8 dark:bg-[#E05A2B]/12'
+                        : 'hover:bg-neutral-50 dark:hover:bg-white/[0.03]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onSelectTrack(tr.id, selectedQueuePlaylist ? selectedQueuePlaylist.id : null)
+                      }
+                      className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                    >
+                      <span className="w-5 text-right text-xs font-mono tabular-nums text-neutral-400 shrink-0">
+                        {idx + 1}
+                      </span>
+                      <CoverArtwork
+                        coverUrl={tr.coverUrl}
+                        title={tr.title}
+                        artist={tr.artist}
+                        sizeClass="w-9 h-9"
+                        roundedClass="rounded-md"
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div
+                          className={`text-sm font-medium truncate ${
+                            current ? 'text-[#E05A2B]' : 'text-neutral-900 dark:text-neutral-100'
+                          }`}
+                        >
+                          {tr.title}
+                        </div>
+                        <div className="text-xs text-neutral-500 dark:text-neutral-400 truncate">
+                          {tr.artist}
+                          {tr.album ? ` · ${tr.album}` : ''}
+                        </div>
                       </div>
-                    )}
+                    </button>
 
-                    <span className="text-xs font-mono tabular-nums text-neutral-500 dark:text-neutral-400 w-10 text-right">
-                      {formatTime(tr.duration)}
-                    </span>
+                    <div className="flex items-center gap-2 shrink-0 relative">
+                      {playlists.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPlaylistMenuTrackId(playlistMenuTrackId === tr.id ? null : tr.id)
+                          }
+                          className="px-2 py-1 text-[11px] font-medium rounded border border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300 hover:border-[#E05A2B] hover:text-[#E05A2B]"
+                        >
+                          + Playlist
+                        </button>
+                      )}
+
+                      {playlistMenuTrackId === tr.id && (
+                        <div className="absolute right-12 top-7 z-30 w-44 rounded-lg bg-white dark:bg-[#181B24] border border-neutral-200 dark:border-white/15 shadow-lg py-1">
+                          {playlists.map((pl) => (
+                            <button
+                              key={pl.id}
+                              type="button"
+                              onClick={() => {
+                                onAddTrackToPlaylist(pl.id, tr.id);
+                                setPlaylistMenuTrackId(null);
+                              }}
+                              className="w-full text-left px-3 py-1.5 text-xs text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/10 truncate"
+                            >
+                              {pl.name}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      <span className="text-xs font-mono tabular-nums text-neutral-500 dark:text-neutral-400 w-10 text-right">
+                        {formatTime(tr.duration)}
+                      </span>
+                    </div>
                   </div>
-                </div>
-              );
-            })}
+                );
+              })
+            )}
           </div>
         </div>
-
-        {/* 2. Dynamic Synced Lyrics (Right below main player on mobile/tablet; right column on desktop) */}
-        <aside className="order-2 lg:order-none lg:col-start-2 lg:row-start-1 lg:row-span-2 rounded-xl border border-neutral-200 dark:border-white/10 bg-white dark:bg-[#111319] p-4 sm:p-5 h-[420px] sm:h-[460px] lg:h-full lg:min-h-0 flex flex-col overflow-hidden">
-          <LyricsPanel
-            track={activeTrack}
-            currentTime={currentTime}
-            duration={duration}
-            isPlaying={isPlaying}
-            loading={lyricsLoading}
-            onSeek={onSeek}
-            onSearchLyrics={onSearchLyrics}
-            onAdjustOffset={onAdjustLyricsOffset}
-          />
-        </aside>
       </div>
     </div>
   );

@@ -54,7 +54,8 @@ export type VisualizerEffectId =
   | 'oscilloscope'
   | 'ink-water'
   | 'dendrogram'
-  | 'rainbow-waveforms';
+  | 'rainbow-waveforms'
+  | 'circular-rgb';
 
 export interface VisualizerParams {
   sensitivity: number; // 0.3 - 2.5
@@ -77,7 +78,7 @@ export interface VisualizerPreset {
   params: VisualizerParams;
 }
 
-export type AppView = 'player' | 'visualizer' | 'dj' | 'playlists';
+export type AppView = 'player' | 'dj' | 'playlists';
 
 export type RepeatMode = 'off' | 'all' | 'one';
 

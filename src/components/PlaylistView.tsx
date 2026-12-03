@@ -1,11 +1,16 @@
 import { ArrowDown, ArrowUp, FolderPlus, ListMusic, Play, Plus, Search, Trash2, Upload } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { Playlist, Track } from '../types/music';
+import {
+  loadPersistedPlaylistsTabState,
+  savePersistedPlaylistsTabState,
+} from '../utils/storage';
 import { CoverArtwork } from './CoverArtwork';
 
 interface PlaylistViewProps {
   tracks: Track[];
   playlists: Playlist[];
+  hydrated: boolean;
   activeTrackId: string | null;
   activePlaylistId: string | null;
   isPlaying: boolean;
@@ -31,6 +36,7 @@ function formatDuration(sec: number): string {
 export function PlaylistView({
   tracks,
   playlists,
+  hydrated,
   activeTrackId,
   activePlaylistId,
   onPlayTrack,
@@ -44,11 +50,29 @@ export function PlaylistView({
   onTriggerUploadFiles,
   onTriggerUploadFolder,
 }: PlaylistViewProps) {
-  const [selectedPlaylistId, setSelectedPlaylistId] = useState<string>('all');
+  const [selectedPlaylistId, setSelectedPlaylistId] = useState<string>(
+    () => loadPersistedPlaylistsTabState().selectedPlaylistId || 'all',
+  );
   const [newPlaylistName, setNewPlaylistName] = useState('');
   const [editingName, setEditingName] = useState<string | null>(null);
-  const [searchQuery, setSearchQuery] = useState('');
+  const [searchQuery, setSearchQuery] = useState<string>(
+    () => loadPersistedPlaylistsTabState().searchQuery || '',
+  );
   const [addDropdownTrackId, setAddDropdownTrackId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    if (selectedPlaylistId !== 'all' && !playlists.some((p) => p.id === selectedPlaylistId)) {
+      setSelectedPlaylistId('all');
+    }
+  }, [hydrated, playlists, selectedPlaylistId]);
+
+  useEffect(() => {
+    savePersistedPlaylistsTabState({
+      selectedPlaylistId,
+      searchQuery,
+    });
+  }, [selectedPlaylistId, searchQuery]);
 
   const trackMap = useMemo(() => new Map(tracks.map((t) => [t.id, t])), [tracks]);
 

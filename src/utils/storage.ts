@@ -1,4 +1,13 @@
-import type { Playlist, Track, TrackLyrics, VisualizerPreset } from '../types/music';
+import type {
+  AppView,
+  Playlist,
+  RepeatMode,
+  Track,
+  TrackLyrics,
+  VisualizerEffectId,
+  VisualizerParams,
+  VisualizerPreset,
+} from '../types/music';
 
 const DB_NAME = 'djukebox_db';
 const DB_VERSION = 1;
@@ -196,6 +205,10 @@ export async function deleteVisualizerPresetRecord(id: string): Promise<void> {
 }
 
 const THEME_KEY = 'djukebox_theme';
+const VIEW_KEY = 'djukebox_active_view';
+const PLAYER_STATE_KEY = 'djukebox_player_state';
+const PLAYLISTS_STATE_KEY = 'djukebox_playlists_state';
+const DJ_STATE_KEY = 'djukebox_dj_state';
 
 export function loadSavedTheme(): 'light' | 'dark' {
   try {
@@ -210,6 +223,121 @@ export function loadSavedTheme(): 'light' | 'dark' {
 export function saveThemePreference(theme: 'light' | 'dark'): void {
   try {
     localStorage.setItem(THEME_KEY, theme);
+  } catch {
+    // Ignore
+  }
+}
+
+export function loadSavedView(): AppView {
+  try {
+    const val = localStorage.getItem(VIEW_KEY);
+    if (val === 'player' || val === 'dj' || val === 'playlists') return val;
+  } catch {
+    // Ignore
+  }
+  return 'player';
+}
+
+export function saveActiveView(view: AppView): void {
+  try {
+    localStorage.setItem(VIEW_KEY, view);
+  } catch {
+    // Ignore
+  }
+}
+
+export interface PersistedPlayerState {
+  activeTrackId: string | null;
+  activePlaylistId: string | null;
+  queueFilter: string;
+  shuffle: boolean;
+  repeatMode: RepeatMode;
+  volume: number;
+  vizControlsOpen: boolean;
+  selectedPresetId: string;
+  activeEffect: VisualizerEffectId;
+  activeParams: VisualizerParams;
+}
+
+export function loadPersistedPlayerState(): Partial<PersistedPlayerState> {
+  try {
+    const raw = localStorage.getItem(PLAYER_STATE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Partial<PersistedPlayerState>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function savePersistedPlayerState(state: PersistedPlayerState): void {
+  try {
+    localStorage.setItem(PLAYER_STATE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore
+  }
+}
+
+export interface PersistedPlaylistsTabState {
+  selectedPlaylistId: string;
+  searchQuery: string;
+}
+
+export function loadPersistedPlaylistsTabState(): Partial<PersistedPlaylistsTabState> {
+  try {
+    const raw = localStorage.getItem(PLAYLISTS_STATE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Partial<PersistedPlaylistsTabState>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function savePersistedPlaylistsTabState(state: PersistedPlaylistsTabState): void {
+  try {
+    localStorage.setItem(PLAYLISTS_STATE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore
+  }
+}
+
+export interface PersistedDeckState {
+  trackId: string;
+  pitchRate: number;
+  keyLock: boolean;
+  eqLow: number;
+  eqMid: number;
+  eqHigh: number;
+  killLow: boolean;
+  killMid: boolean;
+  killHigh: boolean;
+  colorFilter: number;
+  volume: number;
+}
+
+export interface PersistedDjTabState {
+  deckA: Partial<PersistedDeckState>;
+  deckB: Partial<PersistedDeckState>;
+  crossfader: number;
+  crossfaderCurve: 'smooth' | 'cut';
+  samplerVol: number;
+}
+
+export function loadPersistedDjTabState(): Partial<PersistedDjTabState> {
+  try {
+    const raw = localStorage.getItem(DJ_STATE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Partial<PersistedDjTabState>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function savePersistedDjTabState(state: PersistedDjTabState): void {
+  try {
+    localStorage.setItem(DJ_STATE_KEY, JSON.stringify(state));
   } catch {
     // Ignore
   }

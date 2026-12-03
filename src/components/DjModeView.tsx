@@ -13,10 +13,17 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import { audioEngine } from '../audio/AudioEngine';
 import type { DjDeckId, SamplerPadInfo, Track } from '../types/music';
+import {
+  loadPersistedDjTabState,
+  type PersistedDeckState,
+  savePersistedDjTabState,
+} from '../utils/storage';
 import { CoverArtwork } from './CoverArtwork';
 
 interface DjModeViewProps {
   tracks: Track[];
+  hydrated: boolean;
+  isActive: boolean;
 }
 
 interface DeckUiState {
@@ -40,6 +47,29 @@ interface DeckUiState {
   platterAngle: number;
 }
 
+function buildInitialDeckState(saved: Partial<PersistedDeckState> | undefined, fallbackTrackId: string): DeckUiState {
+  return {
+    trackId: typeof saved?.trackId === 'string' && saved.trackId ? saved.trackId : fallbackTrackId,
+    isPlaying: false,
+    currentTime: 0,
+    duration: 0,
+    pitchRate: typeof saved?.pitchRate === 'number' ? saved.pitchRate : 1.0,
+    keyLock: typeof saved?.keyLock === 'boolean' ? saved.keyLock : true,
+    cuePoint: 0,
+    loopBeats: 0,
+    loopStart: 0,
+    eqLow: typeof saved?.eqLow === 'number' ? saved.eqLow : 0,
+    eqMid: typeof saved?.eqMid === 'number' ? saved.eqMid : 0,
+    eqHigh: typeof saved?.eqHigh === 'number' ? saved.eqHigh : 0,
+    killLow: Boolean(saved?.killLow),
+    killMid: Boolean(saved?.killMid),
+    killHigh: Boolean(saved?.killHigh),
+    colorFilter: typeof saved?.colorFilter === 'number' ? saved.colorFilter : 0,
+    volume: typeof saved?.volume === 'number' ? saved.volume : 0.88,
+    platterAngle: 0,
+  };
+}
+
 function formatTimecode(sec: number): string {
   if (!sec || !Number.isFinite(sec)) return '00:00.0';
   const m = Math.floor(sec / 60);
@@ -48,54 +78,26 @@ function formatTimecode(sec: number): string {
   return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}.${tenth}`;
 }
 
-export function DjModeView({ tracks }: DjModeViewProps) {
-  const initialDeckA = tracks[0]?.id || '';
-  const initialDeckB = tracks[2]?.id || tracks[1]?.id || tracks[0]?.id || '';
+export function DjModeView({ tracks, hydrated, isActive }: DjModeViewProps) {
+  const initialSavedRef = useRef(loadPersistedDjTabState());
 
-  const [deckA, setDeckA] = useState<DeckUiState>({
-    trackId: initialDeckA,
-    isPlaying: false,
-    currentTime: 0,
-    duration: tracks[0]?.duration || 0,
-    pitchRate: 1.0,
-    keyLock: true,
-    cuePoint: 0,
-    loopBeats: 0,
-    loopStart: 0,
-    eqLow: 0,
-    eqMid: 0,
-    eqHigh: 0,
-    killLow: false,
-    killMid: false,
-    killHigh: false,
-    colorFilter: 0,
-    volume: 0.88,
-    platterAngle: 0,
-  });
+  const [deckA, setDeckA] = useState<DeckUiState>(() =>
+    buildInitialDeckState(initialSavedRef.current.deckA, tracks[0]?.id || ''),
+  );
 
-  const [deckB, setDeckB] = useState<DeckUiState>({
-    trackId: initialDeckB,
-    isPlaying: false,
-    currentTime: 0,
-    duration: tracks.find((t) => t.id === initialDeckB)?.duration || 0,
-    pitchRate: 1.0,
-    keyLock: true,
-    cuePoint: 0,
-    loopBeats: 0,
-    loopStart: 0,
-    eqLow: 0,
-    eqMid: 0,
-    eqHigh: 0,
-    killLow: false,
-    killMid: false,
-    killHigh: false,
-    colorFilter: 0,
-    volume: 0.88,
-    platterAngle: 0,
-  });
+  const [deckB, setDeckB] = useState<DeckUiState>(() =>
+    buildInitialDeckState(
+      initialSavedRef.current.deckB,
+      tracks[2]?.id || tracks[1]?.id || tracks[0]?.id || '',
+    ),
+  );
 
-  const [crossfader, setCrossfader] = useState(0);
-  const [crossfaderCurve, setCrossfaderCurve] = useState<'smooth' | 'cut'>('smooth');
+  const [crossfader, setCrossfader] = useState<number>(
+    () => (typeof initialSavedRef.current.crossfader === 'number' ? initialSavedRef.current.crossfader : 0),
+  );
+  const [crossfaderCurve, setCrossfaderCurve] = useState<'smooth' | 'cut'>(
+    () => (initialSavedRef.current.crossfaderCurve === 'cut' ? 'cut' : 'smooth'),
+  );
   const [vuLevels, setVuLevels] = useState<{ a: number; b: number; master: number }>({
     a: 0,
     b: 0,
@@ -104,7 +106,9 @@ export function DjModeView({ tracks }: DjModeViewProps) {
 
   const [pads, setPads] = useState<SamplerPadInfo[]>([]);
   const [activePadId, setActivePadId] = useState<string | null>(null);
-  const [samplerVol, setSamplerVol] = useState(0.9);
+  const [samplerVol, setSamplerVol] = useState<number>(
+    () => (typeof initialSavedRef.current.samplerVol === 'number' ? initialSavedRef.current.samplerVol : 0.9),
+  );
   const [captureTargetMode, setCaptureTargetMode] = useState(false);
 
   const [isRecording, setIsRecording] = useState(false);
@@ -123,11 +127,90 @@ export function DjModeView({ tracks }: DjModeViewProps) {
   const trackA = tracks.find((t) => t.id === deckA.trackId) || null;
   const trackB = tracks.find((t) => t.id === deckB.trackId) || null;
 
-  // Initialize audio engine & sampler pads
+  // Validate or pick default tracks once IndexedDB hydration completes
+  useEffect(() => {
+    if (!hydrated || tracks.length === 0) return;
+    setDeckA((d) => {
+      if (d.trackId && tracks.some((t) => t.id === d.trackId)) return d;
+      const fallback = tracks[0];
+      return fallback ? { ...d, trackId: fallback.id, duration: fallback.duration || 0 } : d;
+    });
+    setDeckB((d) => {
+      if (d.trackId && tracks.some((t) => t.id === d.trackId)) return d;
+      const fallback = tracks[2] || tracks[1] || tracks[0];
+      return fallback ? { ...d, trackId: fallback.id, duration: fallback.duration || 0 } : d;
+    });
+  }, [hydrated, tracks]);
+
+  // Initialize audio engine, restore audio EQ/mixer settings & sampler pads
   useEffect(() => {
     audioEngine.ensureInitialized();
     setPads(audioEngine.getSamplerPads());
+
+    const applyDeckParams = (deck: DjDeckId, d: DeckUiState) => {
+      audioEngine.setDeckEq(deck, 'low', d.killLow ? -26 : d.eqLow);
+      audioEngine.setDeckEq(deck, 'mid', d.killMid ? -26 : d.eqMid);
+      audioEngine.setDeckEq(deck, 'high', d.killHigh ? -26 : d.eqHigh);
+      audioEngine.setDeckColorFilter(deck, d.colorFilter);
+      audioEngine.setDeckVolume(deck, d.volume);
+    };
+    applyDeckParams('A', deckARef.current);
+    applyDeckParams('B', deckBRef.current);
+    audioEngine.setCrossfader(crossfader, crossfaderCurve);
+    audioEngine.setSamplerVolume(samplerVol);
   }, []);
+
+  // Persist DJ tab configuration to localStorage
+  useEffect(() => {
+    if (!hydrated) return;
+    const toSaved = (d: DeckUiState): PersistedDeckState => ({
+      trackId: d.trackId,
+      pitchRate: d.pitchRate,
+      keyLock: d.keyLock,
+      eqLow: d.eqLow,
+      eqMid: d.eqMid,
+      eqHigh: d.eqHigh,
+      killLow: d.killLow,
+      killMid: d.killMid,
+      killHigh: d.killHigh,
+      colorFilter: d.colorFilter,
+      volume: d.volume,
+    });
+    savePersistedDjTabState({
+      deckA: toSaved(deckA),
+      deckB: toSaved(deckB),
+      crossfader,
+      crossfaderCurve,
+      samplerVol,
+    });
+  }, [
+    hydrated,
+    deckA.trackId,
+    deckA.pitchRate,
+    deckA.keyLock,
+    deckA.eqLow,
+    deckA.eqMid,
+    deckA.eqHigh,
+    deckA.killLow,
+    deckA.killMid,
+    deckA.killHigh,
+    deckA.colorFilter,
+    deckA.volume,
+    deckB.trackId,
+    deckB.pitchRate,
+    deckB.keyLock,
+    deckB.eqLow,
+    deckB.eqMid,
+    deckB.eqHigh,
+    deckB.killLow,
+    deckB.killMid,
+    deckB.killHigh,
+    deckB.colorFilter,
+    deckB.volume,
+    crossfader,
+    crossfaderCurve,
+    samplerVol,
+  ]);
 
   // Load track sources when deck trackId changes
   useEffect(() => {
@@ -182,6 +265,7 @@ export function DjModeView({ tracks }: DjModeViewProps) {
   useEffect(() => {
     let rafId = 0;
     let lastTime = performance.now();
+    let lastMetersNonZero = true;
 
     const step = (now: number) => {
       const dt = Math.min((now - lastTime) / 1000, 0.1);
@@ -189,62 +273,73 @@ export function DjModeView({ tracks }: DjModeViewProps) {
 
       const audioA = audioEngine.getDeckAudio('A');
       const audioB = audioEngine.getDeckAudio('B');
+      const aPlaying = Boolean(audioA && !audioA.paused);
+      const bPlaying = Boolean(audioB && !audioB.paused);
 
       if (audioA) {
         const dA = deckARef.current;
-        if (!audioA.paused && dA.loopBeats > 0 && trackA) {
+        if (aPlaying && dA.loopBeats > 0 && trackA) {
           const beatSec = 60 / (trackA.bpm || 120);
           const loopEnd = dA.loopStart + dA.loopBeats * beatSec;
           if (audioA.currentTime >= loopEnd) {
             audioA.currentTime = dA.loopStart;
           }
         }
-        setDeckA((prev) => ({
-          ...prev,
-          currentTime: audioA.currentTime || 0,
-          duration: Number.isFinite(audioA.duration) && audioA.duration > 0 ? audioA.duration : prev.duration,
-          isPlaying: !audioA.paused,
-          platterAngle: audioA.paused
-            ? prev.platterAngle
-            : (prev.platterAngle + dt * 200 * prev.pitchRate) % 360,
-        }));
+        if (isActive && (aPlaying || dA.isPlaying || Math.abs((audioA.currentTime || 0) - dA.currentTime) > 0.01)) {
+          setDeckA((prev) => ({
+            ...prev,
+            currentTime: audioA.currentTime || 0,
+            duration: Number.isFinite(audioA.duration) && audioA.duration > 0 ? audioA.duration : prev.duration,
+            isPlaying: aPlaying,
+            platterAngle: !aPlaying
+              ? prev.platterAngle
+              : (prev.platterAngle + dt * 200 * prev.pitchRate) % 360,
+          }));
+        }
       }
 
       if (audioB) {
         const dB = deckBRef.current;
-        if (!audioB.paused && dB.loopBeats > 0 && trackB) {
+        if (bPlaying && dB.loopBeats > 0 && trackB) {
           const beatSec = 60 / (trackB.bpm || 120);
           const loopEnd = dB.loopStart + dB.loopBeats * beatSec;
           if (audioB.currentTime >= loopEnd) {
             audioB.currentTime = dB.loopStart;
           }
         }
-        setDeckB((prev) => ({
-          ...prev,
-          currentTime: audioB.currentTime || 0,
-          duration: Number.isFinite(audioB.duration) && audioB.duration > 0 ? audioB.duration : prev.duration,
-          isPlaying: !audioB.paused,
-          platterAngle: audioB.paused
-            ? prev.platterAngle
-            : (prev.platterAngle + dt * 200 * prev.pitchRate) % 360,
-        }));
+        if (isActive && (bPlaying || dB.isPlaying || Math.abs((audioB.currentTime || 0) - dB.currentTime) > 0.01)) {
+          setDeckB((prev) => ({
+            ...prev,
+            currentTime: audioB.currentTime || 0,
+            duration: Number.isFinite(audioB.duration) && audioB.duration > 0 ? audioB.duration : prev.duration,
+            isPlaying: bPlaying,
+            platterAngle: !bPlaying
+              ? prev.platterAngle
+              : (prev.platterAngle + dt * 200 * prev.pitchRate) % 360,
+          }));
+        }
       }
 
-      const lvlA = audioEngine.getDeckLevel('A');
-      const lvlB = audioEngine.getDeckLevel('B');
-      const masterData = audioEngine.getAnalysisData();
-      setVuLevels({
-        a: Math.min(1, lvlA * 1.4),
-        b: Math.min(1, lvlB * 1.4),
-        master: Math.min(1, masterData.rms * 2.2),
-      });
+      if (isActive) {
+        const lvlA = audioEngine.getDeckLevel('A');
+        const lvlB = audioEngine.getDeckLevel('B');
+        const masterData = audioEngine.getAnalysisData();
+        const aVal = Math.min(1, lvlA * 1.4);
+        const bVal = Math.min(1, lvlB * 1.4);
+        const mVal = Math.min(1, masterData.rms * 2.2);
+        const anyNonZero = aVal > 0.002 || bVal > 0.002 || mVal > 0.002;
+        if (anyNonZero || lastMetersNonZero) {
+          lastMetersNonZero = anyNonZero;
+          setVuLevels({ a: aVal, b: bVal, master: mVal });
+        }
+      }
 
       rafId = requestAnimationFrame(step);
     };
 
     rafId = requestAnimationFrame(step);
     return () => cancelAnimationFrame(rafId);
-  }, [trackA?.bpm, trackB?.bpm]);
+  }, [trackA?.bpm, trackB?.bpm, isActive]);
 
   // Recording timer
   useEffect(() => {
@@ -255,8 +350,9 @@ export function DjModeView({ tracks }: DjModeViewProps) {
     return () => window.clearInterval(id);
   }, [isRecording]);
 
-  // Keyboard shortcuts 1..8 for live sampler pads
+  // Keyboard shortcuts 1..8 for live sampler pads (scoped to active DJ tab)
   useEffect(() => {
+    if (!isActive) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
       const idx = Number(e.key) - 1;
@@ -269,7 +365,7 @@ export function DjModeView({ tracks }: DjModeViewProps) {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [pads, samplerVol]);
+  }, [pads, samplerVol, isActive]);
 
   // Deck action helpers
   const togglePlayDeck = (deck: DjDeckId) => {

@@ -5,7 +5,6 @@ import { DjModeView } from './components/DjModeView';
 import { PlayerView } from './components/PlayerView';
 import { PlaylistView } from './components/PlaylistView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallPrompt';
-import { VisualizerStudio } from './components/VisualizerStudio';
 import type {
   AppView,
   Playlist,
@@ -34,7 +33,11 @@ import {
   loadAllPlaylists,
   loadAllTrackRecords,
   loadCustomVisualizerPresets,
+  loadPersistedPlayerState,
   loadSavedTheme,
+  loadSavedView,
+  saveActiveView,
+  savePersistedPlayerState,
   savePlaylistRecord,
   saveThemePreference,
   saveTrackRecord,
@@ -115,19 +118,46 @@ async function collectDroppedFiles(dataTransfer: DataTransfer): Promise<File[]> 
 }
 
 export default function App() {
+  const initialSavedPlayerRef = useRef(loadPersistedPlayerState());
+  const savedPlayer = initialSavedPlayerRef.current;
+
   const [theme, setTheme] = useState<'light' | 'dark'>(() => loadSavedTheme());
-  const [view, setView] = useState<AppView>('player');
+  const [view, setView] = useState<AppView>(() => loadSavedView());
+  const [hydrated, setHydrated] = useState(false);
   const [tracks, setTracks] = useState<Track[]>([]);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
-  const [activeTrackId, setActiveTrackId] = useState<string | null>(null);
-  const [activePlaylistId, setActivePlaylistId] = useState<string | null>(null);
+  const [activeTrackId, setActiveTrackId] = useState<string | null>(
+    () => (typeof savedPlayer.activeTrackId === 'string' ? savedPlayer.activeTrackId : null),
+  );
+  const [activePlaylistId, setActivePlaylistId] = useState<string | null>(
+    () => (typeof savedPlayer.activePlaylistId === 'string' ? savedPlayer.activePlaylistId : null),
+  );
+  const [queueFilter, setQueueFilter] = useState<string>(() => {
+    if (typeof savedPlayer.activePlaylistId === 'string' && savedPlayer.activePlaylistId) {
+      return savedPlayer.activePlaylistId;
+    }
+    return typeof savedPlayer.queueFilter === 'string' && savedPlayer.queueFilter
+      ? savedPlayer.queueFilter
+      : 'all';
+  });
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
-  const [volume, setVolume] = useState(0.85);
-  const [shuffle, setShuffle] = useState(false);
-  const [repeatMode, setRepeatMode] = useState<RepeatMode>('all');
+  const [volume, setVolume] = useState<number>(() =>
+    typeof savedPlayer.volume === 'number' && Number.isFinite(savedPlayer.volume)
+      ? Math.max(0, Math.min(1, savedPlayer.volume))
+      : 0.85,
+  );
+  const [shuffle, setShuffle] = useState<boolean>(() => Boolean(savedPlayer.shuffle));
+  const [repeatMode, setRepeatMode] = useState<RepeatMode>(() =>
+    savedPlayer.repeatMode === 'off' || savedPlayer.repeatMode === 'one' || savedPlayer.repeatMode === 'all'
+      ? savedPlayer.repeatMode
+      : 'all',
+  );
+  const [vizControlsOpen, setVizControlsOpen] = useState<boolean>(() =>
+    Boolean(savedPlayer.vizControlsOpen),
+  );
 
   const [lyricsLoading, setLyricsLoading] = useState(false);
   const [coverLoadingId, setCoverLoadingId] = useState<string | null>(null);
@@ -140,14 +170,18 @@ export default function App() {
     () => [...BUILT_IN_VISUALIZER_PRESETS, ...customPresets],
     [customPresets],
   );
-  const [selectedPresetId, setSelectedPresetId] = useState<string>(
-    BUILT_IN_VISUALIZER_PRESETS[0].id,
+  const [selectedPresetId, setSelectedPresetId] = useState<string>(() =>
+    typeof savedPlayer.selectedPresetId === 'string' && savedPlayer.selectedPresetId
+      ? savedPlayer.selectedPresetId
+      : BUILT_IN_VISUALIZER_PRESETS[0].id,
   );
-  const [activeEffect, setActiveEffect] = useState<VisualizerEffectId>(
-    BUILT_IN_VISUALIZER_PRESETS[0].effect,
+  const [activeEffect, setActiveEffect] = useState<VisualizerEffectId>(() =>
+    savedPlayer.activeEffect || BUILT_IN_VISUALIZER_PRESETS[0].effect,
   );
-  const [activeParams, setActiveParams] = useState<VisualizerParams>(
-    BUILT_IN_VISUALIZER_PRESETS[0].params,
+  const [activeParams, setActiveParams] = useState<VisualizerParams>(() =>
+    savedPlayer.activeParams
+      ? { ...BUILT_IN_VISUALIZER_PRESETS[0].params, ...savedPlayer.activeParams }
+      : BUILT_IN_VISUALIZER_PRESETS[0].params,
   );
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -171,6 +205,40 @@ export default function App() {
     }
     saveThemePreference(theme);
   }, [theme]);
+
+  // Persist active tab
+  useEffect(() => {
+    saveActiveView(view);
+  }, [view]);
+
+  // Persist Player & Visualizer state
+  useEffect(() => {
+    if (!hydrated) return;
+    savePersistedPlayerState({
+      activeTrackId,
+      activePlaylistId,
+      queueFilter,
+      shuffle,
+      repeatMode,
+      volume,
+      vizControlsOpen,
+      selectedPresetId,
+      activeEffect,
+      activeParams,
+    });
+  }, [
+    hydrated,
+    activeTrackId,
+    activePlaylistId,
+    queueFilter,
+    shuffle,
+    repeatMode,
+    volume,
+    vizControlsOpen,
+    selectedPresetId,
+    activeEffect,
+    activeParams,
+  ]);
 
   // Initial load: demo tracks + saved IndexedDB tracks, playlists, and presets
   useEffect(() => {
@@ -217,10 +285,49 @@ export default function App() {
       setTracks(combined);
       setPlaylists(savedPlaylists);
       setCustomPresets(savedPresets);
-      if (combined.length > 0) {
-        setActiveTrackId(combined[0].id);
-        setDuration(combined[0].duration);
+
+      const saved = initialSavedPlayerRef.current;
+      const validPlaylist =
+        typeof saved.activePlaylistId === 'string' &&
+        savedPlaylists.some((p) => p.id === saved.activePlaylistId)
+          ? saved.activePlaylistId
+          : null;
+      setActivePlaylistId(validPlaylist);
+
+      if (validPlaylist) {
+        setQueueFilter(validPlaylist);
+      } else if (
+        typeof saved.queueFilter === 'string' &&
+        saved.queueFilter !== 'all' &&
+        savedPlaylists.some((p) => p.id === saved.queueFilter)
+      ) {
+        setQueueFilter(saved.queueFilter);
+      } else {
+        setQueueFilter('all');
       }
+
+      const savedTrack =
+        typeof saved.activeTrackId === 'string'
+          ? combined.find((t) => t.id === saved.activeTrackId)
+          : undefined;
+      const initialTrack = savedTrack || combined[0] || null;
+      if (initialTrack) {
+        setActiveTrackId(initialTrack.id);
+        setDuration(initialTrack.duration);
+      }
+
+      const mergedPresets = [...BUILT_IN_VISUALIZER_PRESETS, ...savedPresets];
+      if (
+        typeof saved.selectedPresetId === 'string' &&
+        !mergedPresets.some((p) => p.id === saved.selectedPresetId)
+      ) {
+        setSelectedPresetId(BUILT_IN_VISUALIZER_PRESETS[0].id);
+      }
+
+      audioEngine.setMasterVolume(
+        typeof saved.volume === 'number' && Number.isFinite(saved.volume) ? saved.volume : 0.85,
+      );
+      setHydrated(true);
     }
 
     void hydrate();
@@ -588,6 +695,7 @@ export default function App() {
     const tr = tracks.find((t) => t.id === trackId);
     if (!tr) return;
     setActivePlaylistId(playlistId);
+    setQueueFilter(playlistId || 'all');
     setActiveTrackId(trackId);
     const audio = audioEngine.getPlayerAudio();
     if (audio) {
@@ -653,6 +761,12 @@ export default function App() {
 
   const handleDeletePlaylist = (id: string) => {
     setPlaylists((prev) => prev.filter((p) => p.id !== id));
+    if (activePlaylistId === id) {
+      setActivePlaylistId(null);
+    }
+    if (queueFilter === id) {
+      setQueueFilter('all');
+    }
     void deletePlaylistRecord(id);
   };
 
@@ -766,7 +880,6 @@ export default function App() {
 
   const navItems: Array<{ id: AppView; label: string }> = [
     { id: 'player', label: 'Player' },
-    { id: 'visualizer', label: 'Visualizer' },
     { id: 'dj', label: 'DJ Deck' },
     { id: 'playlists', label: 'Playlists' },
   ];
@@ -906,15 +1019,17 @@ export default function App() {
         })}
       </nav>
 
-      {/* Main Viewport */}
+      {/* Main Viewport: keep tabs mounted so each remembers its exact state */}
       <main className="flex-1 min-h-0 overflow-hidden relative">
-        {view === 'player' && (
+        <div className={view === 'player' ? 'h-full' : 'hidden'} aria-hidden={view !== 'player'}>
           <PlayerView
             isDark={theme === 'dark'}
+            isActiveTab={view === 'player'}
             tracks={tracks}
             playlists={playlists}
             activeTrack={activeTrack}
             activePlaylistId={activePlaylistId}
+            queueFilter={queueFilter}
             isPlaying={isPlaying}
             currentTime={currentTime}
             duration={duration}
@@ -925,7 +1040,11 @@ export default function App() {
             coverLoadingId={coverLoadingId}
             activeEffect={activeEffect}
             activeParams={activeParams}
+            presets={allPresets}
+            selectedPresetId={selectedPresetId}
+            vizControlsOpen={vizControlsOpen}
             onSelectTrack={handleSelectTrack}
+            onChangeQueueFilter={setQueueFilter}
             onTogglePlay={handleTogglePlay}
             onPrev={handlePrevTrack}
             onNext={handleNextTrack}
@@ -947,34 +1066,24 @@ export default function App() {
             onAddTrackToPlaylist={handleAddTrackToPlaylist}
             onTriggerUploadFiles={() => fileInputRef.current?.click()}
             onTriggerUploadFolder={() => folderInputRef.current?.click()}
-            onOpenVisualizer={() => setView('visualizer')}
-          />
-        )}
-
-        {view === 'visualizer' && (
-          <VisualizerStudio
-            isDark={theme === 'dark'}
-            currentTrack={activeTrack}
-            isPlaying={isPlaying}
-            onTogglePlay={handleTogglePlay}
-            activeEffect={activeEffect}
-            activeParams={activeParams}
-            presets={allPresets}
-            selectedPresetId={selectedPresetId}
+            onToggleVizControls={() => setVizControlsOpen((o) => !o)}
             onSelectEffect={handleSelectEffect}
             onUpdateParams={(patch) => setActiveParams((p) => ({ ...p, ...patch }))}
             onApplyPreset={handleApplyPreset}
             onSavePreset={handleSaveCustomPreset}
             onDeletePreset={handleDeleteCustomPreset}
           />
-        )}
+        </div>
 
-        {view === 'dj' && <DjModeView tracks={tracks} />}
+        <div className={view === 'dj' ? 'h-full' : 'hidden'} aria-hidden={view !== 'dj'}>
+          <DjModeView tracks={tracks} hydrated={hydrated} isActive={view === 'dj'} />
+        </div>
 
-        {view === 'playlists' && (
+        <div className={view === 'playlists' ? 'h-full' : 'hidden'} aria-hidden={view !== 'playlists'}>
           <PlaylistView
             tracks={tracks}
             playlists={playlists}
+            hydrated={hydrated}
             activeTrackId={activeTrackId}
             activePlaylistId={activePlaylistId}
             isPlaying={isPlaying}
@@ -992,7 +1101,7 @@ export default function App() {
             onTriggerUploadFiles={() => fileInputRef.current?.click()}
             onTriggerUploadFolder={() => folderInputRef.current?.click()}
           />
-        )}
+        </div>
 
         {/* Import Toast */}
         {importNotice && (
