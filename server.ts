@@ -32,15 +32,26 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    const appOrigin = process.env.APP_URL?.replace(/\/+$/, '');
+    const sendSpaHtml = (_req: express.Request, res: express.Response) => {
       const indexFile = path.join(distDir, 'index.html');
-      if (fs.existsSync(indexFile)) {
-        res.sendFile(indexFile);
-      } else {
+      if (!fs.existsSync(indexFile)) {
         res.status(404).send('Build not found');
+        return;
       }
-    });
+      if (appOrigin && appOrigin !== 'https://djuke.ninjukustudio.com') {
+        const html = fs
+          .readFileSync(indexFile, 'utf8')
+          .replaceAll('https://djuke.ninjukustudio.com', appOrigin);
+        res.type('html').send(html);
+        return;
+      }
+      res.sendFile(indexFile);
+    };
+
+    app.get('/', sendSpaHtml);
+    app.use(express.static(distDir));
+    app.get('*', sendSpaHtml);
   }
 
   app.listen(PORT, '0.0.0.0', () => {
