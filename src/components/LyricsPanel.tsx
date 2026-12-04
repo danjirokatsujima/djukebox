@@ -21,15 +21,107 @@ interface KaraokeToken {
   wl: number;
 }
 
+interface ComputedLyricEntry extends SyncedLyricLine {
+  sweepDuration?: number;
+  isSectionHeader?: boolean;
+}
+
+const LRC_META_LINE_RE = /^\s*\[(?:ar|ti|al|au|by|length|offset|re|ve|id):[^\]]*\]\s*$/i;
+const SECTION_HEADER_RE =
+  /^[\[(]\s*(?:verse|chorus|pre-?chorus|post-?chorus|bridge|intro|outro|hook|refrain|instrumental|solo|interlude|break|spoken|ad-?lib|tag|coda|fade\s*out)(?:[\s:#\-\d/a-zA-Z]*)\s*[\])]$/i;
+
+function buildProceduralPlainLines(
+  plainText: string,
+  trackDuration: number,
+): ComputedLyricEntry[] {
+  const rawLines = plainText.split(/\r?\n/);
+  const parsedRows: Array<{
+    text: string;
+    trailingBlanks: number;
+    isSectionHeader: boolean;
+  }> = [];
+
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      if (parsedRows.length > 0) {
+        parsedRows[parsedRows.length - 1].trailingBlanks += 1;
+      }
+      continue;
+    }
+    if (LRC_META_LINE_RE.test(trimmed)) continue;
+
+    parsedRows.push({
+      text: trimmed,
+      trailingBlanks: 0,
+      isSectionHeader: SECTION_HEADER_RE.test(trimmed),
+    });
+  }
+
+  if (parsedRows.length === 0) return [];
+
+  const effectiveDuration =
+    trackDuration > 0 && Number.isFinite(trackDuration)
+      ? trackDuration
+      : Math.max(45, parsedRows.length * 3.5);
+
+  const introSec =
+    effectiveDuration < 16
+      ? effectiveDuration * 0.05
+      : Math.min(11, Math.max(1.2, effectiveDuration * 0.055));
+  const outroSec =
+    effectiveDuration < 16
+      ? effectiveDuration * 0.05
+      : Math.min(13, Math.max(1.5, effectiveDuration * 0.06));
+  const vocalSpan = Math.max(3, effectiveDuration - introSec - outroSec);
+
+  const weighted = parsedRows.map((row, idx) => {
+    const isLast = idx === parsedRows.length - 1;
+    if (row.isSectionHeader) {
+      return {
+        ...row,
+        singWeight: 1.4,
+        gapWeight: 0,
+      };
+    }
+    const coreLen = row.text.replace(/\s+/g, '').length;
+    const punctPause =
+      (row.text.match(/[,;:\-—]/g)?.length || 0) * 1.3 +
+      (row.text.match(/[.!?]/g)?.length || 0) * 2.0;
+    const singWeight = 5.0 + coreLen * 0.65 + punctPause;
+    const gapWeight = isLast ? 0 : Math.min(2, row.trailingBlanks) * 4.2;
+    return {
+      ...row,
+      singWeight,
+      gapWeight,
+    };
+  });
+
+  const totalWeight = weighted.reduce((acc, r) => acc + r.singWeight + r.gapWeight, 0) || 1;
+  let cursor = 0;
+
+  return weighted.map((row) => {
+    const startTime = introSec + (cursor / totalWeight) * vocalSpan;
+    const sweepDuration = Math.max(0.4, (row.singWeight / totalWeight) * vocalSpan);
+    cursor += row.singWeight + row.gapWeight;
+    return {
+      time: startTime,
+      text: row.text,
+      sweepDuration,
+      isSectionHeader: row.isSectionHeader,
+    };
+  });
+}
+
 function formatOffset(sec: number): string {
   if (Math.abs(sec) < 0.05) return '0.0s';
   return `${sec > 0 ? '+' : ''}${sec.toFixed(1)}s`;
 }
 
-function findActiveLineIndex(synced: SyncedLyricLine[], effectiveTime: number): number {
+function findActiveLineIndex(lines: ComputedLyricEntry[], effectiveTime: number): number {
   let idx = -1;
-  for (let i = 0; i < synced.length; i++) {
-    if (synced[i].time <= effectiveTime + 0.08) {
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].time <= effectiveTime + 0.08) {
       idx = i;
     } else {
       break;
@@ -39,13 +131,16 @@ function findActiveLineIndex(synced: SyncedLyricLine[], effectiveTime: number): 
 }
 
 function getLineSweepDuration(
-  synced: SyncedLyricLine[],
+  lines: ComputedLyricEntry[],
   index: number,
   trackDuration: number,
 ): number {
-  const line = synced[index];
+  const line = lines[index];
   if (!line) return 4;
-  const nextLine = synced[index + 1];
+  if (typeof line.sweepDuration === 'number' && line.sweepDuration > 0) {
+    return line.sweepDuration;
+  }
+  const nextLine = lines[index + 1];
 
   if (line.words && line.words.length > 0) {
     const fallbackEnd = line.words[line.words.length - 1].time + 1.1;
@@ -67,20 +162,20 @@ function getLineSweepDuration(
 }
 
 function computeLineProgress(
-  synced: SyncedLyricLine[],
+  lines: ComputedLyricEntry[],
   index: number,
   effectiveTime: number,
   trackDuration: number,
 ): number {
-  if (index < 0 || index >= synced.length) return 0;
-  const line = synced[index];
-  const sweepDur = getLineSweepDuration(synced, index, trackDuration);
+  if (index < 0 || index >= lines.length) return 0;
+  const line = lines[index];
+  const sweepDur = getLineSweepDuration(lines, index, trackDuration);
   const raw = (effectiveTime - line.time) / sweepDur;
   return Math.max(0, Math.min(1, raw));
 }
 
 function buildKaraokeTokens(
-  line: SyncedLyricLine,
+  line: ComputedLyricEntry,
   sweepDuration: number,
 ): KaraokeToken[] {
   if (line.words && line.words.length > 0) {
@@ -148,11 +243,22 @@ export function LyricsPanel({
   const lyrics = track?.lyrics;
   const offset = lyrics?.offsetSeconds || 0;
   const effectiveTime = currentTime + offset;
+  const resolvedDuration = duration > 0 ? duration : track?.duration || 0;
 
-  const syncedLines = lyrics?.synced || [];
+  const hasTrueSync = Boolean(lyrics?.synced && lyrics.synced.length > 0);
+
+  const displayLines = useMemo<ComputedLyricEntry[]>(() => {
+    if (lyrics?.synced && lyrics.synced.length > 0) {
+      return lyrics.synced;
+    }
+    if (lyrics?.plain) {
+      return buildProceduralPlainLines(lyrics.plain, resolvedDuration);
+    }
+    return [];
+  }, [lyrics?.synced, lyrics?.plain, resolvedDuration]);
 
   const [activeIndex, setActiveIndex] = useState<number>(() =>
-    syncedLines.length > 0 ? findActiveLineIndex(syncedLines, effectiveTime) : -1,
+    displayLines.length > 0 ? findActiveLineIndex(displayLines, effectiveTime) : -1,
   );
   const activeIndexRef = useRef(activeIndex);
   activeIndexRef.current = activeIndex;
@@ -166,30 +272,30 @@ export function LyricsPanel({
 
   // Immediate sync on seek, offset change, track switch, or pause
   useEffect(() => {
-    if (syncedLines.length === 0) {
+    if (displayLines.length === 0) {
       if (activeIndexRef.current !== -1) setActiveIndex(-1);
       return;
     }
-    const nextIdx = findActiveLineIndex(syncedLines, effectiveTime);
+    const nextIdx = findActiveLineIndex(displayLines, effectiveTime);
     if (nextIdx !== activeIndexRef.current) {
       setActiveIndex(nextIdx);
     }
     if (activeLineRef.current && nextIdx >= 0) {
-      const p = computeLineProgress(syncedLines, nextIdx, effectiveTime, duration);
+      const p = computeLineProgress(displayLines, nextIdx, effectiveTime, resolvedDuration);
       activeLineRef.current.style.setProperty('--kp', p.toFixed(4));
     }
-  }, [syncedLines, effectiveTime, duration]);
+  }, [displayLines, effectiveTime, resolvedDuration]);
 
   // High-FPS karaoke progress loop during playback
   useEffect(() => {
-    if (!isPlaying || syncedLines.length === 0) return;
+    if (!isPlaying || displayLines.length === 0) return;
 
     let rafId = 0;
     const tick = () => {
       const audio = audioEngine.getPlayerAudio();
       const liveBaseTime = audio && !audio.paused ? audio.currentTime : currentTime;
       const liveEffTime = liveBaseTime + offset;
-      const idx = findActiveLineIndex(syncedLines, liveEffTime);
+      const idx = findActiveLineIndex(displayLines, liveEffTime);
 
       if (idx !== activeIndexRef.current) {
         activeIndexRef.current = idx;
@@ -197,7 +303,7 @@ export function LyricsPanel({
       }
 
       if (activeLineRef.current && idx >= 0) {
-        const p = computeLineProgress(syncedLines, idx, liveEffTime, duration);
+        const p = computeLineProgress(displayLines, idx, liveEffTime, resolvedDuration);
         activeLineRef.current.style.setProperty('--kp', p.toFixed(4));
       }
 
@@ -206,14 +312,14 @@ export function LyricsPanel({
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isPlaying, syncedLines, offset, duration, currentTime]);
+  }, [isPlaying, displayLines, offset, resolvedDuration, currentTime]);
 
   // Apply initial progress immediately after activeIndex switches to a new row
   useEffect(() => {
-    if (!activeLineRef.current || activeIndex < 0 || syncedLines.length === 0) return;
+    if (!activeLineRef.current || activeIndex < 0 || displayLines.length === 0) return;
     const audio = audioEngine.getPlayerAudio();
     const liveBaseTime = audio && !audio.paused ? audio.currentTime : currentTime;
-    const p = computeLineProgress(syncedLines, activeIndex, liveBaseTime + offset, duration);
+    const p = computeLineProgress(displayLines, activeIndex, liveBaseTime + offset, resolvedDuration);
     activeLineRef.current.style.setProperty('--kp', p.toFixed(4));
   }, [activeIndex]);
 
@@ -232,10 +338,10 @@ export function LyricsPanel({
   }, [activeIndex]);
 
   const activeLineTokens = useMemo(() => {
-    if (activeIndex < 0 || activeIndex >= syncedLines.length) return [];
-    const sweepDur = getLineSweepDuration(syncedLines, activeIndex, duration);
-    return buildKaraokeTokens(syncedLines[activeIndex], sweepDur);
-  }, [syncedLines, activeIndex, duration]);
+    if (activeIndex < 0 || activeIndex >= displayLines.length) return [];
+    const sweepDur = getLineSweepDuration(displayLines, activeIndex, resolvedDuration);
+    return buildKaraokeTokens(displayLines[activeIndex], sweepDur);
+  }, [displayLines, activeIndex, resolvedDuration]);
 
   if (!track) {
     return (
@@ -257,7 +363,13 @@ export function LyricsPanel({
             Lyrics
           </h3>
           <div className="flex items-center gap-1.5 text-xs text-neutral-500 dark:text-neutral-400 truncate">
-            <span>{lyrics?.synced?.length ? 'Synced · Karaoke' : lyrics?.plain ? 'Plain text' : 'Lookup'}</span>
+            <span>
+              {hasTrueSync
+                ? 'Synced · Karaoke'
+                : displayLines.length > 0
+                  ? 'Auto-timed · Karaoke'
+                  : 'Lookup'}
+            </span>
             {lyrics?.source && (
               <>
                 <span aria-hidden="true">·</span>
@@ -268,7 +380,7 @@ export function LyricsPanel({
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
-          {lyrics?.synced && lyrics.synced.length > 0 && (
+          {displayLines.length > 0 && (
             <div className="flex items-center border border-neutral-200 dark:border-white/10 rounded-md bg-neutral-100 dark:bg-white/5">
               <button
                 type="button"
@@ -374,14 +486,14 @@ export function LyricsPanel({
               No vocal lyrics reported for this recording.
             </p>
           </div>
-        ) : syncedLines.length > 0 ? (
+        ) : displayLines.length > 0 ? (
           <div className="space-y-1.5">
-            {syncedLines.map((line, idx) => {
+            {displayLines.map((line, idx) => {
               const isActive = idx === activeIndex;
               const isPast = idx < activeIndex;
               return (
                 <button
-                  key={`${line.time}-${idx}`}
+                  key={`${line.time.toFixed(2)}-${idx}`}
                   ref={isActive ? activeLineRef : undefined}
                   type="button"
                   onClick={() => onSeek(Math.max(0, line.time - offset))}
@@ -389,10 +501,10 @@ export function LyricsPanel({
                     isActive
                       ? ({
                           '--kp': computeLineProgress(
-                            syncedLines,
+                            displayLines,
                             idx,
                             effectiveTime,
-                            duration,
+                            resolvedDuration,
                           ).toFixed(4),
                         } as CSSProperties)
                       : undefined
@@ -400,9 +512,11 @@ export function LyricsPanel({
                   className={`relative w-full text-left px-2.5 py-2 rounded-md transition-all duration-150 block overflow-hidden ${
                     isActive
                       ? 'karaoke-row font-semibold text-base bg-neutral-200/75 dark:bg-white/[0.08]'
-                      : isPast
-                        ? 'text-neutral-400 dark:text-neutral-500 text-sm hover:text-neutral-700 dark:hover:text-neutral-300'
-                        : 'text-neutral-600 dark:text-neutral-400 text-sm hover:text-neutral-900 dark:hover:text-neutral-200'
+                      : line.isSectionHeader
+                        ? 'text-xs font-semibold tracking-wide uppercase text-neutral-400/90 dark:text-neutral-500 pt-3'
+                        : isPast
+                          ? 'text-neutral-400 dark:text-neutral-500 text-sm hover:text-neutral-700 dark:hover:text-neutral-300'
+                          : 'text-neutral-600 dark:text-neutral-400 text-sm hover:text-neutral-900 dark:hover:text-neutral-200'
                   }`}
                 >
                   {isActive ? (
