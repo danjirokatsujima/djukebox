@@ -23,6 +23,8 @@ export interface StoredTrackRecord {
   duration: number;
   bpm: number;
   fileName: string;
+  fileSize?: number;
+  fingerprint?: string;
   folderPath: string;
   audioBlob?: Blob;
   coverBlob?: Blob;
@@ -54,15 +56,20 @@ function openDb(): Promise<IDBDatabase> {
   });
 }
 
+export async function saveTrackRecordStrict(record: StoredTrackRecord): Promise<void> {
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_TRACKS, 'readwrite');
+    tx.objectStore(STORE_TRACKS).put(record);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error || new Error('Failed to save track to IndexedDB'));
+    tx.onabort = () => reject(tx.error || new Error('IndexedDB storage transaction aborted'));
+  });
+}
+
 export async function saveTrackRecord(record: StoredTrackRecord): Promise<void> {
   try {
-    const db = await openDb();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_TRACKS, 'readwrite');
-      tx.objectStore(STORE_TRACKS).put(record);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-    });
+    await saveTrackRecordStrict(record);
   } catch {
     // Ignore storage quota issues gracefully
   }

@@ -23,6 +23,18 @@ export interface TrackLyrics {
   resolvedAlbum?: string | null;
 }
 
+export interface PlaylistTrackFingerprint {
+  id: string;
+  fingerprint?: string;
+  fileName: string;
+  fileSize?: number;
+  title: string;
+  artist: string;
+  album: string;
+  duration: number;
+  isDemo?: boolean;
+}
+
 export interface Track {
   id: string;
   title: string;
@@ -31,6 +43,8 @@ export interface Track {
   duration: number; // seconds
   bpm: number;
   fileName: string;
+  fileSize?: number;
+  fingerprint?: string;
   folderPath: string;
   audioUrl: string;
   coverUrl: string | null;
@@ -45,6 +59,7 @@ export interface Playlist {
   id: string;
   name: string;
   trackIds: string[];
+  pendingTracks?: PlaylistTrackFingerprint[];
   createdAt: number;
   updatedAt: number;
 }

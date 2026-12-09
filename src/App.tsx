@@ -1,6 +1,7 @@
 import { Moon, Sun, Upload } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { audioEngine } from './audio/AudioEngine';
+import { ConfirmModal, type ConfirmModalRequest } from './components/ConfirmModal';
 import { DjModeView } from './components/DjModeView';
 import { PlayerView } from './components/PlayerView';
 import { PlaylistView } from './components/PlaylistView';
@@ -27,6 +28,15 @@ import {
 } from './utils/audioMetadata';
 import { BUILT_IN_VISUALIZER_PRESETS, createDemoTracks } from './utils/demoAudio';
 import {
+  computeTrackFingerprint,
+  findDuplicateLibraryTrack,
+  mergeImportedPlaylistsBundle,
+  reconcilePlaylistsWithLibrary,
+  serializePlaylistsBundle,
+  triggerPlaylistsDownload,
+  type PlaylistImportSummary,
+} from './utils/playlistSync';
+import {
   deletePlaylistRecord,
   deleteTrackRecord,
   deleteVisualizerPresetRecord,
@@ -45,6 +55,11 @@ import {
   saveVisualizerPresetRecord,
   updateTrackMetadataInDb,
 } from './utils/storage';
+import {
+  exportFullZipBackup,
+  importFullZipBackup,
+  type ZipImportSummary,
+} from './utils/zipBackup';
 
 const AUDIO_EXTENSIONS = /\.(mp3|wav|flac|ogg|m4a|aac|opus|webm|aiff)$/i;
 
@@ -167,6 +182,8 @@ export default function App() {
   const [coverLoadingId, setCoverLoadingId] = useState<string | null>(null);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [importNotice, setImportNotice] = useState<string | null>(null);
+  const [zipBusy, setZipBusy] = useState(false);
+  const [confirmRequest, setConfirmRequest] = useState<ConfirmModalRequest | null>(null);
 
   // Visualizer state
   const [customPresets, setCustomPresets] = useState<VisualizerPreset[]>([]);
@@ -190,9 +207,33 @@ export default function App() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
-  const coverLookupInFlightRef = useRef<Map<string, Track | null>>(new Map());
+  const coverLookupInFlightRef = useRef<
+    Map<
+      string,
+      { track: Track; manual?: boolean; bypassCache?: boolean; preferLyricsMetadata?: boolean } | null
+    >
+  >(new Map());
+  const noticeTimerRef = useRef<number | null>(null);
   const tracksRef = useRef<Track[]>(tracks);
   tracksRef.current = tracks;
+  const playlistsRef = useRef<Playlist[]>(playlists);
+  playlistsRef.current = playlists;
+  const customPresetsRef = useRef<VisualizerPreset[]>(customPresets);
+  customPresetsRef.current = customPresets;
+
+  const showNotice = useCallback((message: string | null, durationMs = 4200) => {
+    if (noticeTimerRef.current !== null) {
+      window.clearTimeout(noticeTimerRef.current);
+      noticeTimerRef.current = null;
+    }
+    setImportNotice(message);
+    if (message && durationMs > 0) {
+      noticeTimerRef.current = window.setTimeout(() => {
+        setImportNotice(null);
+        noticeTimerRef.current = null;
+      }, durationMs);
+    }
+  }, []);
 
   const playerTracks = useMemo(
     () => (hideSamples ? tracks.filter((t) => !t.isDemo) : tracks),
@@ -271,6 +312,18 @@ export default function App() {
           rec.coverUrl && !rec.coverUrl.startsWith('blob:') ? rec.coverUrl : null;
         const coverUrl = rec.coverBlob ? URL.createObjectURL(rec.coverBlob) : persistedUrl;
         const coverSource = !coverUrl && rec.coverSource === 'internet' ? 'none' : rec.coverSource;
+        const fileSize = rec.fileSize || rec.audioBlob.size;
+        const fingerprint =
+          rec.fingerprint ||
+          computeTrackFingerprint({
+            id: rec.id,
+            fileName: rec.fileName,
+            fileSize,
+            title: rec.title,
+            artist: rec.artist,
+            duration: rec.duration,
+            isDemo: rec.isDemo,
+          });
         restoredTracks.push({
           id: rec.id,
           title: rec.title,
@@ -279,6 +332,8 @@ export default function App() {
           duration: rec.duration,
           bpm: rec.bpm,
           fileName: rec.fileName,
+          fileSize,
+          fingerprint,
           folderPath: rec.folderPath,
           audioUrl,
           coverUrl,
@@ -291,14 +346,21 @@ export default function App() {
       }
 
       const combined = [...restoredTracks, ...demos];
+      const reconciled = reconcilePlaylistsWithLibrary(savedPlaylists, combined);
+      if (reconciled.changedPlaylists.length > 0) {
+        for (const changedPl of reconciled.changedPlaylists) {
+          void savePlaylistRecord(changedPl);
+        }
+      }
+
       setTracks(combined);
-      setPlaylists(savedPlaylists);
+      setPlaylists(reconciled.nextPlaylists);
       setCustomPresets(savedPresets);
 
       const saved = initialSavedPlayerRef.current;
       const validPlaylist =
         typeof saved.activePlaylistId === 'string' &&
-        savedPlaylists.some((p) => p.id === saved.activePlaylistId)
+        reconciled.nextPlaylists.some((p) => p.id === saved.activePlaylistId)
           ? saved.activePlaylistId
           : null;
       setActivePlaylistId(validPlaylist);
@@ -308,7 +370,7 @@ export default function App() {
       } else if (
         typeof saved.queueFilter === 'string' &&
         saved.queueFilter !== 'all' &&
-        savedPlaylists.some((p) => p.id === saved.queueFilter)
+        reconciled.nextPlaylists.some((p) => p.id === saved.queueFilter)
       ) {
         setQueueFilter(saved.queueFilter);
       } else {
@@ -351,52 +413,106 @@ export default function App() {
   }, []);
 
   // Automatic cover art lookup helper (internet tier, informed by resolved lyrics when available)
-  const lookupInternetCoverForTrack = useCallback(async (track: Track) => {
-    if (coverLookupInFlightRef.current.has(track.id)) {
-      // If a newer lyrics-enriched lookup arrives while in flight, queue it for right after
-      if (track.lyrics?.found) {
-        coverLookupInFlightRef.current.set(track.id, track);
+  const lookupInternetCoverForTrack = useCallback(
+    async (
+      track: Track,
+      options?: {
+        manual?: boolean;
+        bypassCache?: boolean;
+        preferLyricsMetadata?: boolean;
+      },
+    ) => {
+      if (coverLookupInFlightRef.current.has(track.id)) {
+        if (options?.manual || track.lyrics?.found) {
+          coverLookupInFlightRef.current.set(track.id, {
+            track,
+            manual: options?.manual,
+            bypassCache: options?.bypassCache,
+            preferLyricsMetadata: options?.preferLyricsMetadata,
+          });
+        }
+        return;
       }
-      return;
-    }
 
-    coverLookupInFlightRef.current.set(track.id, null);
-    setCoverLoadingId(track.id);
-    let queuedRetry: Track | null = null;
-    try {
-      const res = await fetchInternetCoverArt(
-        track.artist,
-        track.title,
-        track.album,
-        track.lyrics,
-      );
-      if (res) {
-        setTracks((prev) =>
-          prev.map((t) =>
-            t.id === track.id
-              ? { ...t, coverUrl: res.coverUrl, coverSource: res.source }
-              : t,
-          ),
+      coverLookupInFlightRef.current.set(track.id, null);
+      setCoverLoadingId(track.id);
+      let queuedRetry: {
+        track: Track;
+        manual?: boolean;
+        bypassCache?: boolean;
+        preferLyricsMetadata?: boolean;
+      } | null = null;
+      let foundResult = false;
+      try {
+        const res = await fetchInternetCoverArt(
+          track.artist,
+          track.title,
+          track.album,
+          track.lyrics,
+          {
+            bypassCache: options?.bypassCache,
+            preferLyricsMetadata: options?.preferLyricsMetadata,
+          },
         );
-        void updateTrackMetadataInDb(track.id, {
-          coverBlob: res.coverBlob || undefined,
-          coverUrl: res.coverBlob ? null : res.proxyUrl,
-          coverSource: res.source,
-        });
+        if (res) {
+          foundResult = true;
+          const prevCover = tracksRef.current.find((t) => t.id === track.id)?.coverUrl;
+          setTracks((prev) =>
+            prev.map((t) =>
+              t.id === track.id
+                ? { ...t, coverUrl: res.coverUrl, coverSource: res.source }
+                : t,
+            ),
+          );
+          if (prevCover && prevCover !== res.coverUrl && prevCover.startsWith('blob:')) {
+            URL.revokeObjectURL(prevCover);
+          }
+          void updateTrackMetadataInDb(track.id, {
+            coverBlob: res.coverBlob || undefined,
+            coverUrl: res.coverBlob ? null : res.proxyUrl,
+            coverSource: res.source,
+          });
+          if (options?.manual) {
+            showNotice('Updated cover art from online search', 3200);
+          }
+        } else if (options?.manual) {
+          const hasAnyQuery = Boolean(
+            (track.artist && track.artist !== 'Unknown Artist') ||
+              track.title ||
+              track.album ||
+              track.lyrics?.resolvedArtist ||
+              track.lyrics?.resolvedTitle,
+          );
+          showNotice(
+            hasAnyQuery
+              ? 'No matching cover art found online for this track'
+              : 'Refine artist or track title in Lyrics search to look up cover art',
+            4000,
+          );
+        }
+      } finally {
+        queuedRetry = coverLookupInFlightRef.current.get(track.id) || null;
+        coverLookupInFlightRef.current.delete(track.id);
+        setCoverLoadingId((prev) => (prev === track.id ? null : prev));
       }
-    } finally {
-      queuedRetry = coverLookupInFlightRef.current.get(track.id) || null;
-      coverLookupInFlightRef.current.delete(track.id);
-      setCoverLoadingId((prev) => (prev === track.id ? null : prev));
-    }
 
-    if (queuedRetry) {
-      const latest = tracksRef.current.find((t) => t.id === queuedRetry.id) || queuedRetry;
-      if (latest.coverSource !== 'embedded' && latest.coverSource !== 'folder') {
-        void lookupInternetCoverForTrack(latest);
+      if (queuedRetry && (!foundResult || queuedRetry.manual)) {
+        const latest =
+          tracksRef.current.find((t) => t.id === queuedRetry.track.id) || queuedRetry.track;
+        if (
+          queuedRetry.manual ||
+          (latest.coverSource !== 'embedded' && latest.coverSource !== 'folder')
+        ) {
+          void lookupInternetCoverForTrack(latest, {
+            manual: queuedRetry.manual,
+            bypassCache: queuedRetry.bypassCache,
+            preferLyricsMetadata: queuedRetry.preferLyricsMetadata,
+          });
+        }
       }
-    }
-  }, []);
+    },
+    [showNotice],
+  );
 
   // Lyrics lookup helper (also teaches cover art module from resolved lyrics metadata)
   const lookupLyricsForTrack = useCallback(
@@ -456,7 +572,10 @@ export default function App() {
             album: nextAlbum || currentTrack.album,
             lyrics: result,
           };
-          void lookupInternetCoverForTrack(enrichedTrack);
+          void lookupInternetCoverForTrack(enrichedTrack, {
+            bypassCache: fromManualSearch,
+            preferLyricsMetadata: fromManualSearch || revealedArtist || revealedAlbum,
+          });
         }
       }
     },
@@ -610,7 +729,7 @@ export default function App() {
     };
   }, [handleNextTrack]);
 
-  // Import local files & folders (in-file -> in-folder -> on-internet cover art waterfall)
+  // Import local files & folders (in-file -> in-folder -> on-internet cover art waterfall + dupe guardrails)
   const importLocalFiles = useCallback(
     async (fileList: FileList | File[]) => {
       const files = Array.from(fileList);
@@ -619,14 +738,35 @@ export default function App() {
       );
       if (audioFiles.length === 0) return;
 
-      setImportNotice(`Importing ${audioFiles.length} audio file${audioFiles.length > 1 ? 's' : ''}...`);
+      showNotice(
+        `Importing ${audioFiles.length} audio file${audioFiles.length > 1 ? 's' : ''}...`,
+        0,
+      );
       const folderImagesMap = indexFolderImages(files);
       const ctx = audioEngine.ensureInitialized();
 
       const addedTracks: Track[] = [];
+      let skippedDuplicates = 0;
 
       for (const file of audioFiles) {
+        const folderPath = getFolderPath(file);
         const meta = await parseAudioFileMetadata(file, folderImagesMap);
+
+        const existingDupe = findDuplicateLibraryTrack(
+          file,
+          {
+            title: meta.title,
+            artist: meta.artist,
+            duration: meta.duration,
+            folderPath,
+          },
+          [...tracksRef.current, ...addedTracks],
+        );
+        if (existingDupe) {
+          skippedDuplicates += 1;
+          continue;
+        }
+
         const audioInfo = await analyzeAudioBufferPeaksAndBpm(file, ctx);
 
         const finalDuration = meta.duration > 0 ? meta.duration : audioInfo.duration;
@@ -651,18 +791,31 @@ export default function App() {
             })()
           : null;
 
-        const folderPath = getFolderPath(file);
+        const resolvedTitle = meta.title;
+        const resolvedArtist =
+          meta.artist === 'Unknown Artist' && parsedLyrics?.resolvedArtist
+            ? parsedLyrics.resolvedArtist
+            : meta.artist;
+        const fingerprint = computeTrackFingerprint({
+          id,
+          fileName: file.name,
+          fileSize: file.size,
+          title: resolvedTitle,
+          artist: resolvedArtist,
+          duration: finalDuration,
+          isDemo: false,
+        });
+
         const track: Track = {
           id,
-          title: meta.title,
-          artist:
-            meta.artist === 'Unknown Artist' && parsedLyrics?.resolvedArtist
-              ? parsedLyrics.resolvedArtist
-              : meta.artist,
+          title: resolvedTitle,
+          artist: resolvedArtist,
           album: meta.album || parsedLyrics?.resolvedAlbum || '',
           duration: finalDuration,
           bpm: finalBpm,
           fileName: file.name,
+          fileSize: file.size,
+          fingerprint,
           folderPath,
           audioUrl: URL.createObjectURL(file),
           coverUrl: meta.coverUrl,
@@ -684,6 +837,8 @@ export default function App() {
           duration: track.duration,
           bpm: track.bpm,
           fileName: track.fileName,
+          fileSize: track.fileSize,
+          fingerprint: track.fingerprint,
           folderPath: track.folderPath,
           audioBlob: file,
           coverBlob: meta.coverBlob || undefined,
@@ -694,19 +849,47 @@ export default function App() {
         });
       }
 
-      setTracks((prev) => [...addedTracks, ...prev]);
+      const nextLibrary = [...addedTracks, ...tracksRef.current];
+      if (addedTracks.length > 0) {
+        setTracks(nextLibrary);
 
-      if (addedTracks[0]) {
-        setActiveTrackId(addedTracks[0].id);
-        const audio = audioEngine.getPlayerAudio();
-        if (audio) {
-          audio.src = addedTracks[0].audioUrl;
-          audio.load();
-          void audio.play().catch(() => {});
+        if (addedTracks[0]) {
+          setActiveTrackId(addedTracks[0].id);
+          const audio = audioEngine.getPlayerAudio();
+          if (audio) {
+            audio.src = addedTracks[0].audioUrl;
+            audio.load();
+            void audio.play().catch(() => {});
+          }
         }
       }
 
-      setImportNotice(null);
+      // Auto-link any pending tracks from imported playlists
+      const reconciled = reconcilePlaylistsWithLibrary(playlistsRef.current, nextLibrary);
+      if (reconciled.changedPlaylists.length > 0) {
+        setPlaylists(reconciled.nextPlaylists);
+        for (const changedPl of reconciled.changedPlaylists) {
+          void savePlaylistRecord(changedPl);
+        }
+      }
+
+      const noticeParts: string[] = [];
+      if (addedTracks.length > 0) {
+        noticeParts.push(
+          `Added ${addedTracks.length} track${addedTracks.length === 1 ? '' : 's'}`,
+        );
+      }
+      if (skippedDuplicates > 0) {
+        noticeParts.push(
+          `${skippedDuplicates} duplicate${skippedDuplicates === 1 ? '' : 's'} skipped`,
+        );
+      }
+      if (reconciled.linkedCount > 0) {
+        noticeParts.push(
+          `${reconciled.linkedCount} pending playlist track${reconciled.linkedCount === 1 ? '' : 's'} linked`,
+        );
+      }
+      showNotice(noticeParts.length > 0 ? noticeParts.join(' · ') : null, 4500);
 
       // Step 3 of Cover Art Waterfall: throttled internet search (max 2 concurrent) for tracks lacking embedded/folder cover art
       const missingCoverTracks = addedTracks.filter((tr) => !tr.coverUrl);
@@ -728,7 +911,7 @@ export default function App() {
         })();
       }
     },
-    [lookupInternetCoverForTrack],
+    [lookupInternetCoverForTrack, showNotice],
   );
 
   // Player controls
@@ -776,12 +959,21 @@ export default function App() {
     audioEngine.setMasterVolume(vol);
   };
 
-  // Playlist CRUD
+  // Playlist CRUD (with duplicate guardrails)
   const handleCreatePlaylist = (name: string): string => {
+    const trimmed = name.trim();
+    const existing = playlistsRef.current.find(
+      (p) => p.name.trim().toLowerCase() === trimmed.toLowerCase(),
+    );
+    if (existing) {
+      showNotice(`Playlist "${existing.name}" already exists`);
+      return existing.id;
+    }
+
     const id = `pl-${Date.now()}`;
     const pl: Playlist = {
       id,
-      name,
+      name: trimmed,
       trackIds: [],
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -792,10 +984,20 @@ export default function App() {
   };
 
   const handleRenamePlaylist = (id: string, name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const conflict = playlistsRef.current.find(
+      (p) => p.id !== id && p.name.trim().toLowerCase() === trimmed.toLowerCase(),
+    );
+    if (conflict) {
+      showNotice(`Playlist "${conflict.name}" already exists`);
+      return;
+    }
+
     setPlaylists((prev) =>
       prev.map((p) => {
         if (p.id !== id) return p;
-        const updated = { ...p, name, updatedAt: Date.now() };
+        const updated = { ...p, name: trimmed, updatedAt: Date.now() };
         void savePlaylistRecord(updated);
         return updated;
       }),
@@ -803,20 +1005,51 @@ export default function App() {
   };
 
   const handleDeletePlaylist = (id: string) => {
-    setPlaylists((prev) => prev.filter((p) => p.id !== id));
-    if (activePlaylistId === id) {
-      setActivePlaylistId(null);
-    }
-    if (queueFilter === id) {
-      setQueueFilter('all');
-    }
-    void deletePlaylistRecord(id);
+    const target = playlistsRef.current.find((p) => p.id === id);
+    if (!target) return;
+    setConfirmRequest({
+      title: `Delete playlist "${target.name}"?`,
+      message: `This removes the playlist (${target.trackIds.length} track${
+        target.trackIds.length === 1 ? '' : 's'
+      }).`,
+      detail: 'Your local audio files will remain safe in All Local Tracks.',
+      confirmLabel: 'Delete Playlist',
+      tone: 'danger',
+      onConfirm: () => {
+        setPlaylists((prev) => prev.filter((p) => p.id !== id));
+        if (activePlaylistId === id) {
+          setActivePlaylistId(null);
+        }
+        if (queueFilter === id) {
+          setQueueFilter('all');
+        }
+        void deletePlaylistRecord(id);
+        showNotice(`Deleted playlist "${target.name}"`, 3000);
+      },
+    });
   };
 
   const handleAddTrackToPlaylist = (playlistId: string, trackId: string) => {
+    const targetPlaylist = playlistsRef.current.find((p) => p.id === playlistId);
+    if (!targetPlaylist) return;
+
+    const incomingTrack = tracksRef.current.find((t) => t.id === trackId);
+    const alreadyPresent = targetPlaylist.trackIds.some((existingId) => {
+      if (existingId === trackId) return true;
+      if (!incomingTrack?.fingerprint) return false;
+      const existingTrack = tracksRef.current.find((t) => t.id === existingId);
+      return Boolean(existingTrack?.fingerprint && existingTrack.fingerprint === incomingTrack.fingerprint);
+    });
+
+    if (alreadyPresent) {
+      showNotice(`Already in "${targetPlaylist.name}"`, 2800);
+      return;
+    }
+
     setPlaylists((prev) =>
       prev.map((p) => {
         if (p.id !== playlistId) return p;
+        if (p.trackIds.includes(trackId)) return p;
         const updated = {
           ...p,
           trackIds: [...p.trackIds, trackId],
@@ -828,17 +1061,222 @@ export default function App() {
     );
   };
 
-  const handleRemoveTrackFromPlaylist = (playlistId: string, index: number) => {
-    setPlaylists((prev) =>
-      prev.map((p) => {
-        if (p.id !== playlistId) return p;
-        const nextIds = [...p.trackIds];
-        nextIds.splice(index, 1);
-        const updated = { ...p, trackIds: nextIds, updatedAt: Date.now() };
-        void savePlaylistRecord(updated);
-        return updated;
-      }),
+  const handleExportPlaylists = useCallback(() => {
+    if (playlistsRef.current.length === 0) {
+      showNotice('Create at least one playlist before exporting');
+      return;
+    }
+    const bundle = serializePlaylistsBundle(playlistsRef.current, tracksRef.current);
+    const fileName = triggerPlaylistsDownload(bundle);
+    showNotice(
+      `Exported ${bundle.playlists.length} playlist${bundle.playlists.length === 1 ? '' : 's'} (${fileName})`,
     );
+  }, [showNotice]);
+
+  const handleImportPlaylists = useCallback(
+    async (
+      file: File,
+    ): Promise<{ ok: true; summary: PlaylistImportSummary } | { ok: false; error: string }> => {
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text) as unknown;
+        const { nextPlaylists, changedPlaylists, summary } = mergeImportedPlaylistsBundle(
+          parsed,
+          playlistsRef.current,
+          tracksRef.current,
+        );
+
+        if (changedPlaylists.length > 0) {
+          setPlaylists(nextPlaylists);
+          for (const pl of changedPlaylists) {
+            void savePlaylistRecord(pl);
+          }
+        }
+
+        const parts: string[] = [];
+        if (summary.createdPlaylists > 0) parts.push(`${summary.createdPlaylists} new`);
+        if (summary.mergedPlaylists > 0) parts.push(`${summary.mergedPlaylists} updated`);
+        if (summary.unchangedPlaylists > 0) parts.push(`${summary.unchangedPlaylists} unchanged`);
+        if (summary.tracksLinked > 0) parts.push(`${summary.tracksLinked} linked`);
+        if (summary.duplicatesSkipped > 0) parts.push(`${summary.duplicatesSkipped} dupes skipped`);
+        if (summary.pendingTracksCount > 0) {
+          parts.push(`${summary.pendingTracksCount} awaiting local files`);
+        }
+
+        showNotice(
+          parts.length > 0 ? `Playlist sync: ${parts.join(' · ')}` : 'Playlists already up to date',
+          5500,
+        );
+        return { ok: true, summary };
+      } catch (err) {
+        const msg =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Could not read playlist JSON file.';
+        showNotice(msg, 5000);
+        return { ok: false, error: msg };
+      }
+    },
+    [showNotice],
+  );
+
+  const handleExportZipBackup = useCallback(async () => {
+    const localCount = tracksRef.current.filter((t) => !t.isDemo).length;
+    if (
+      localCount === 0 &&
+      playlistsRef.current.length === 0 &&
+      customPresetsRef.current.length === 0
+    ) {
+      showNotice('Add local tracks, playlists, or custom presets before creating a ZIP backup');
+      return;
+    }
+    if (zipBusy) return;
+    setZipBusy(true);
+    try {
+      const res = await exportFullZipBackup({
+        tracks: tracksRef.current,
+        playlists: playlistsRef.current,
+        customPresets: customPresetsRef.current,
+        onProgress: (msg) => showNotice(msg, 0),
+      });
+      const sizeMb = (res.totalBytes / (1024 * 1024)).toFixed(1);
+      showNotice(
+        `Backup ready: ${res.trackCount} track${res.trackCount === 1 ? '' : 's'}, ${
+          res.playlistCount
+        } playlist${res.playlistCount === 1 ? '' : 's'} (${sizeMb} MB)`,
+        5500,
+      );
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message ? err.message : 'Failed to create ZIP backup.';
+      showNotice(msg, 5000);
+    } finally {
+      setZipBusy(false);
+    }
+  }, [showNotice, zipBusy]);
+
+  const handleImportZipBackup = useCallback(
+    async (
+      file: File,
+    ): Promise<{ ok: true; summary: ZipImportSummary } | { ok: false; error: string }> => {
+      if (zipBusy) {
+        return { ok: false, error: 'A backup operation is already in progress.' };
+      }
+      setZipBusy(true);
+      try {
+        const result = await importFullZipBackup({
+          file,
+          existingTracks: tracksRef.current,
+          existingPlaylists: playlistsRef.current,
+          existingPresets: [...BUILT_IN_VISUALIZER_PRESETS, ...customPresetsRef.current],
+          onProgress: (msg) => showNotice(msg, 0),
+        });
+
+        if (result.addedTracks.length > 0) {
+          setTracks((prev) => [...result.addedTracks, ...prev]);
+        }
+        if (result.addedPresets.length > 0) {
+          setCustomPresets((prev) => [...prev, ...result.addedPresets]);
+        }
+        if (result.changedPlaylists.length > 0) {
+          setPlaylists(result.nextPlaylists);
+        }
+
+        const { summary } = result;
+        const parts: string[] = [];
+        if (summary.tracksRestored > 0) parts.push(`${summary.tracksRestored} tracks restored`);
+        if (summary.tracksSkippedDupes > 0) {
+          parts.push(`${summary.tracksSkippedDupes} duplicate tracks skipped`);
+        }
+        if (summary.playlistSummary.createdPlaylists > 0) {
+          parts.push(`${summary.playlistSummary.createdPlaylists} playlists added`);
+        }
+        if (summary.playlistSummary.mergedPlaylists > 0) {
+          parts.push(`${summary.playlistSummary.mergedPlaylists} playlists merged`);
+        }
+        if (summary.presetsRestored > 0) {
+          parts.push(`${summary.presetsRestored} presets restored`);
+        }
+        if (summary.quotaReached) {
+          parts.push('browser storage quota reached');
+        }
+
+        showNotice(
+          parts.length > 0
+            ? `ZIP restore: ${parts.join(' · ')}`
+            : 'ZIP backup matched existing library (no changes)',
+          6000,
+        );
+        return { ok: true, summary };
+      } catch (err) {
+        const msg =
+          err instanceof Error && err.message ? err.message : 'Could not restore ZIP backup.';
+        showNotice(msg, 5500);
+        return { ok: false, error: msg };
+      } finally {
+        setZipBusy(false);
+      }
+    },
+    [showNotice, zipBusy],
+  );
+
+  const handleClearPendingTracks = useCallback(
+    (playlistId: string) => {
+      const target = playlistsRef.current.find((p) => p.id === playlistId);
+      const count = target?.pendingTracks?.length || 0;
+      if (!target || count === 0) return;
+      setConfirmRequest({
+        title: `Dismiss ${count} pending track${count === 1 ? '' : 's'}?`,
+        message: `Clear waiting file references from "${target.name}"?`,
+        detail: 'Djukebox will stop auto-linking these tracks if you import those audio files later.',
+        confirmLabel: 'Clear Pending',
+        tone: 'warning',
+        onConfirm: () => {
+          setPlaylists((prev) =>
+            prev.map((p) => {
+              if (p.id !== playlistId) return p;
+              const updated: Playlist = {
+                ...p,
+                pendingTracks: undefined,
+                updatedAt: Date.now(),
+              };
+              void savePlaylistRecord(updated);
+              return updated;
+            }),
+          );
+        },
+      });
+    },
+    [],
+  );
+
+  const handleRemoveTrackFromPlaylist = (playlistId: string, index: number) => {
+    const targetPlaylist = playlistsRef.current.find((p) => p.id === playlistId);
+    if (!targetPlaylist) return;
+    const targetTrackId = targetPlaylist.trackIds[index];
+    const targetTrack = tracksRef.current.find((t) => t.id === targetTrackId);
+
+    setConfirmRequest({
+      title: `Remove "${targetTrack?.title || 'track'}" from "${targetPlaylist.name}"?`,
+      message: 'This only removes the song from this playlist.',
+      detail: 'The audio file will remain available in All Local Tracks.',
+      confirmLabel: 'Remove',
+      tone: 'danger',
+      onConfirm: () => {
+        setPlaylists((prev) =>
+          prev.map((p) => {
+            if (p.id !== playlistId) return p;
+            const nextIds = [...p.trackIds];
+            if (index >= 0 && index < nextIds.length) {
+              nextIds.splice(index, 1);
+            }
+            const updated = { ...p, trackIds: nextIds, updatedAt: Date.now() };
+            void savePlaylistRecord(updated);
+            return updated;
+          }),
+        );
+      },
+    });
   };
 
   const handleMoveTrackInPlaylist = (playlistId: string, fromIdx: number, toIdx: number) => {
@@ -857,20 +1295,58 @@ export default function App() {
   };
 
   const handleRemoveLibraryTrack = (trackId: string) => {
-    setTracks((prev) => prev.filter((t) => t.id !== trackId));
-    void deleteTrackRecord(trackId);
-    setPlaylists((prev) =>
-      prev.map((p) => {
-        if (!p.trackIds.includes(trackId)) return p;
-        const updated = {
-          ...p,
-          trackIds: p.trackIds.filter((id) => id !== trackId),
-          updatedAt: Date.now(),
-        };
-        void savePlaylistRecord(updated);
-        return updated;
-      }),
-    );
+    const targetTrack = tracksRef.current.find((t) => t.id === trackId);
+    if (!targetTrack) return;
+
+    setConfirmRequest({
+      title: `Delete "${targetTrack.title}" from library?`,
+      message: 'This permanently removes the saved audio file from browser storage.',
+      detail: 'It will also be removed from any custom playlists containing it.',
+      confirmLabel: 'Delete Track',
+      tone: 'danger',
+      onConfirm: () => {
+        const remainingTracks = tracksRef.current.filter((t) => t.id !== trackId);
+        if (activeTrackId === trackId) {
+          const audio = audioEngine.getPlayerAudio();
+          if (audio) {
+            audio.pause();
+            audio.removeAttribute('src');
+            audio.load();
+          }
+          setIsPlaying(false);
+          setCurrentTime(0);
+          const nextPool = hideSamples
+            ? remainingTracks.filter((t) => !t.isDemo)
+            : remainingTracks;
+          const nextActive = nextPool[0] || null;
+          setActiveTrackId(nextActive ? nextActive.id : null);
+          setDuration(nextActive ? nextActive.duration : 0);
+        }
+
+        if (targetTrack.audioUrl.startsWith('blob:')) {
+          URL.revokeObjectURL(targetTrack.audioUrl);
+        }
+        if (targetTrack.coverUrl?.startsWith('blob:')) {
+          URL.revokeObjectURL(targetTrack.coverUrl);
+        }
+
+        setTracks(remainingTracks);
+        void deleteTrackRecord(trackId);
+        setPlaylists((prev) =>
+          prev.map((p) => {
+            if (!p.trackIds.includes(trackId)) return p;
+            const updated = {
+              ...p,
+              trackIds: p.trackIds.filter((id) => id !== trackId),
+              updatedAt: Date.now(),
+            };
+            void savePlaylistRecord(updated);
+            return updated;
+          }),
+        );
+        showNotice(`Deleted "${targetTrack.title}" from library`, 3000);
+      },
+    });
   };
 
   // Visualizer preset handlers
@@ -903,11 +1379,24 @@ export default function App() {
   };
 
   const handleDeleteCustomPreset = (id: string) => {
-    setCustomPresets((prev) => prev.filter((p) => p.id !== id));
-    void deleteVisualizerPresetRecord(id);
-    const fallback = BUILT_IN_VISUALIZER_PRESETS.find((p) => p.effect === activeEffect) || BUILT_IN_VISUALIZER_PRESETS[0];
-    setSelectedPresetId(fallback.id);
-    setActiveParams(fallback.params);
+    const targetPreset = customPresetsRef.current.find((p) => p.id === id);
+    if (!targetPreset) return;
+    setConfirmRequest({
+      title: `Delete preset "${targetPreset.name}"?`,
+      message: 'This permanently deletes your saved custom visualizer preset.',
+      confirmLabel: 'Delete Preset',
+      tone: 'danger',
+      onConfirm: () => {
+        setCustomPresets((prev) => prev.filter((p) => p.id !== id));
+        void deleteVisualizerPresetRecord(id);
+        const fallback =
+          BUILT_IN_VISUALIZER_PRESETS.find((p) => p.effect === activeEffect) ||
+          BUILT_IN_VISUALIZER_PRESETS[0];
+        setSelectedPresetId(fallback.id);
+        setActiveParams(fallback.params);
+        showNotice(`Deleted preset "${targetPreset.name}"`, 3000);
+      },
+    });
   };
 
   const handleAdjustLyricsOffset = (trackId: string, offsetSeconds: number) => {
@@ -1103,8 +1592,14 @@ export default function App() {
             }}
             onAdjustLyricsOffset={handleAdjustLyricsOffset}
             onRefreshCoverArt={(id) => {
-              const tr = tracks.find((t) => t.id === id);
-              if (tr) void lookupInternetCoverForTrack(tr);
+              const tr = tracksRef.current.find((t) => t.id === id);
+              if (tr) {
+                void lookupInternetCoverForTrack(tr, {
+                  manual: true,
+                  bypassCache: true,
+                  preferLyricsMetadata: Boolean(tr.lyrics?.found),
+                });
+              }
             }}
             onAddTrackToPlaylist={handleAddTrackToPlaylist}
             onTriggerUploadFiles={() => fileInputRef.current?.click()}
@@ -1145,6 +1640,13 @@ export default function App() {
             onRemoveLibraryTrack={handleRemoveLibraryTrack}
             onTriggerUploadFiles={() => fileInputRef.current?.click()}
             onTriggerUploadFolder={() => folderInputRef.current?.click()}
+            onExportPlaylists={handleExportPlaylists}
+            onImportPlaylists={handleImportPlaylists}
+            onExportZipBackup={handleExportZipBackup}
+            onImportZipBackup={handleImportZipBackup}
+            customPresetsCount={customPresets.length}
+            zipBusy={zipBusy}
+            onClearPendingTracks={handleClearPendingTracks}
           />
         </div>
 
@@ -1157,6 +1659,9 @@ export default function App() {
 
         {/* Offline Indicator */}
         <OfflineIndicator />
+
+        {/* Confirmation Modal for Delete Actions */}
+        <ConfirmModal request={confirmRequest} onClose={() => setConfirmRequest(null)} />
 
         {/* Drag-and-Drop Overlay */}
         {isDraggingFiles && (

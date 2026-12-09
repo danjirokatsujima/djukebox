@@ -172,9 +172,10 @@ export function PlayerView({
                   {activeTrack && (
                     <button
                       type="button"
+                      disabled={coverLoadingId === activeTrack.id}
                       onClick={() => onRefreshCoverArt(activeTrack.id)}
                       title="Search internet for cover art"
-                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300 hover:border-[#E05A2B] hover:text-[#E05A2B] transition-colors shrink-0"
+                      className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300 hover:border-[#E05A2B] hover:text-[#E05A2B] disabled:opacity-60 transition-colors shrink-0"
                     >
                       <RefreshCw
                         className={`w-3.5 h-3.5 ${coverLoadingId === activeTrack.id ? 'animate-spin' : ''}`}

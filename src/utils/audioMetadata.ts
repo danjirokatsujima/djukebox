@@ -239,20 +239,35 @@ export function extractLrcTags(raw: string): { artist?: string; title?: string; 
   return result;
 }
 
+export interface CoverArtFetchOptions {
+  bypassCache?: boolean;
+  preferLyricsMetadata?: boolean;
+}
+
 export async function fetchInternetCoverArt(
   artist: string,
   title: string,
   album: string,
   lyrics?: TrackLyrics | null,
+  options?: CoverArtFetchOptions,
 ): Promise<{ coverUrl: string; proxyUrl: string; coverBlob: Blob | null; source: CoverSource } | null> {
   const lrcTags = lyrics?.plain ? extractLrcTags(lyrics.plain) : {};
   const resolvedArtist = cleanNonPlaceholder(lyrics?.resolvedArtist) || lrcTags.artist || '';
   const resolvedTitle = cleanNonPlaceholder(lyrics?.resolvedTitle) || lrcTags.title || '';
   const resolvedAlbum = cleanNonPlaceholder(lyrics?.resolvedAlbum) || lrcTags.album || '';
 
-  const primaryArtist = cleanNonPlaceholder(artist) || resolvedArtist;
-  const primaryTitle = cleanNonPlaceholder(title) || resolvedTitle;
-  const primaryAlbum = cleanNonPlaceholder(album) || resolvedAlbum;
+  const fileArtist = cleanNonPlaceholder(artist);
+  const fileTitle = cleanNonPlaceholder(title);
+  const fileAlbum = cleanNonPlaceholder(album);
+
+  const preferLyrics = Boolean(options?.preferLyricsMetadata && (resolvedArtist || resolvedTitle || resolvedAlbum));
+  const primaryArtist = preferLyrics ? (resolvedArtist || fileArtist) : (fileArtist || resolvedArtist);
+  const primaryTitle = preferLyrics ? (resolvedTitle || fileTitle) : (fileTitle || resolvedTitle);
+  const primaryAlbum = preferLyrics ? (resolvedAlbum || fileAlbum) : (fileAlbum || resolvedAlbum);
+
+  const secondaryArtist = preferLyrics ? fileArtist : resolvedArtist;
+  const secondaryTitle = preferLyrics ? fileTitle : resolvedTitle;
+  const secondaryAlbum = preferLyrics ? fileAlbum : resolvedAlbum;
 
   if (!primaryArtist && !primaryTitle && !primaryAlbum) return null;
 
@@ -261,24 +276,32 @@ export async function fetchInternetCoverArt(
     if (primaryArtist) params.set('artist', primaryArtist);
     if (primaryTitle) params.set('title', primaryTitle);
     if (primaryAlbum) params.set('album', primaryAlbum);
-    if (resolvedArtist && resolvedArtist.toLowerCase() !== primaryArtist.toLowerCase()) {
-      params.set('altArtist', resolvedArtist);
+    if (secondaryArtist && secondaryArtist.toLowerCase() !== primaryArtist.toLowerCase()) {
+      params.set('altArtist', secondaryArtist);
     }
-    if (resolvedTitle && resolvedTitle.toLowerCase() !== primaryTitle.toLowerCase()) {
-      params.set('altTitle', resolvedTitle);
+    if (secondaryTitle && secondaryTitle.toLowerCase() !== primaryTitle.toLowerCase()) {
+      params.set('altTitle', secondaryTitle);
     }
-    if (resolvedAlbum && resolvedAlbum.toLowerCase() !== primaryAlbum.toLowerCase()) {
-      params.set('altAlbum', resolvedAlbum);
+    if (secondaryAlbum && secondaryAlbum.toLowerCase() !== primaryAlbum.toLowerCase()) {
+      params.set('altAlbum', secondaryAlbum);
+    }
+    if (options?.bypassCache) {
+      params.set('fresh', '1');
+      params.set('_t', String(Date.now()));
     }
 
-    const res = await fetch(`/api/cover-art?${params.toString()}`);
+    const fetchOpts: RequestInit | undefined = options?.bypassCache
+      ? { cache: 'no-store' }
+      : undefined;
+
+    const res = await fetch(`/api/cover-art?${params.toString()}`, fetchOpts);
     if (!res.ok) return null;
     const data = (await res.json()) as { found?: boolean; url?: string | null };
     if (!data.found || !data.url) return null;
 
     // Fetch via proxy into Blob for offline IndexedDB caching
     try {
-      const imgRes = await fetch(data.url);
+      const imgRes = await fetch(data.url, fetchOpts);
       if (imgRes.ok) {
         const blob = await imgRes.blob();
         if (blob.size > 0 && blob.type.startsWith('image/')) {
@@ -400,9 +423,9 @@ export async function fetchDynamicLyrics(
       source: data.source || 'LRCLIB',
       instrumental: Boolean(data.instrumental),
       offsetSeconds: 0,
-      resolvedArtist: cleanNonPlaceholder(data.artistName) || lrcTags.artist || null,
-      resolvedTitle: cleanNonPlaceholder(data.trackName) || lrcTags.title || null,
-      resolvedAlbum: cleanNonPlaceholder(data.albumName) || lrcTags.album || null,
+      resolvedArtist: cleanNonPlaceholder(data.artistName) || lrcTags.artist || cleanArtist || null,
+      resolvedTitle: cleanNonPlaceholder(data.trackName) || lrcTags.title || cleanNonPlaceholder(title) || null,
+      resolvedAlbum: cleanNonPlaceholder(data.albumName) || lrcTags.album || cleanNonPlaceholder(album) || null,
     };
   } catch {
     return { found: false, synced: [], plain: null, source: null, instrumental: false, offsetSeconds: 0 };

@@ -1,6 +1,25 @@
-import { ArrowDown, ArrowUp, Eye, EyeOff, FolderPlus, ListMusic, Play, Plus, Search, Trash2, Upload } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import {
+  Archive,
+  ArrowDown,
+  ArrowUp,
+  Check,
+  Download,
+  Eye,
+  EyeOff,
+  FileUp,
+  FolderPlus,
+  ListMusic,
+  Play,
+  Plus,
+  Search,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Playlist, Track } from '../types/music';
+import type { PlaylistImportSummary } from '../utils/playlistSync';
+import type { ZipImportSummary } from '../utils/zipBackup';
 import {
   loadPersistedPlaylistsTabState,
   savePersistedPlaylistsTabState,
@@ -26,6 +45,17 @@ interface PlaylistViewProps {
   onRemoveLibraryTrack: (trackId: string) => void;
   onTriggerUploadFiles: () => void;
   onTriggerUploadFolder: () => void;
+  onExportPlaylists: () => void;
+  onImportPlaylists: (
+    file: File,
+  ) => Promise<{ ok: true; summary: PlaylistImportSummary } | { ok: false; error: string }>;
+  onExportZipBackup: () => Promise<void>;
+  onImportZipBackup: (
+    file: File,
+  ) => Promise<{ ok: true; summary: ZipImportSummary } | { ok: false; error: string }>;
+  customPresetsCount: number;
+  zipBusy: boolean;
+  onClearPendingTracks: (playlistId: string) => void;
 }
 
 function formatDuration(sec: number): string {
@@ -34,6 +64,11 @@ function formatDuration(sec: number): string {
   const s = Math.floor(sec % 60);
   return `${m}:${s.toString().padStart(2, '0')}`;
 }
+
+type SyncBannerState =
+  | { kind: 'json'; ok: true; summary: PlaylistImportSummary }
+  | { kind: 'zip'; ok: true; summary: ZipImportSummary }
+  | { kind: 'json' | 'zip'; ok: false; error: string };
 
 export function PlaylistView({
   tracks,
@@ -53,6 +88,13 @@ export function PlaylistView({
   onRemoveLibraryTrack,
   onTriggerUploadFiles,
   onTriggerUploadFolder,
+  onExportPlaylists,
+  onImportPlaylists,
+  onExportZipBackup,
+  onImportZipBackup,
+  customPresetsCount,
+  zipBusy,
+  onClearPendingTracks,
 }: PlaylistViewProps) {
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string>(
     () => loadPersistedPlaylistsTabState().selectedPlaylistId || 'all',
@@ -63,6 +105,9 @@ export function PlaylistView({
     () => loadPersistedPlaylistsTabState().searchQuery || '',
   );
   const [addDropdownTrackId, setAddDropdownTrackId] = useState<string | null>(null);
+  const [syncFeedback, setSyncFeedback] = useState<SyncBannerState | null>(null);
+  const bundleInputRef = useRef<HTMLInputElement | null>(null);
+  const zipInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -128,11 +173,17 @@ export function PlaylistView({
     return displayedItems.reduce((acc, item) => acc + (item.track.duration || 0), 0);
   }, [displayedItems]);
 
+  const hasBackupableData = useMemo(
+    () =>
+      tracks.some((t) => !t.isDemo) || playlists.length > 0 || customPresetsCount > 0,
+    [tracks, playlists.length, customPresetsCount],
+  );
+
   return (
     <div className="h-full overflow-y-auto lg:overflow-hidden thin-scroll">
       <div className="max-w-[1320px] mx-auto px-3 sm:px-6 py-4 sm:py-6 flex flex-col lg:h-full lg:grid lg:grid-cols-[280px_1fr] gap-5 lg:gap-6">
         {/* Left Sidebar: Library + Custom Playlists */}
-        <aside className="flex flex-col border border-neutral-200 dark:border-white/10 rounded-xl bg-white dark:bg-[#111319] p-4 max-h-[300px] lg:max-h-none lg:h-full lg:min-h-0">
+        <aside className="flex flex-col border border-neutral-200 dark:border-white/10 rounded-xl bg-white dark:bg-[#111319] p-4 max-h-[380px] lg:max-h-none lg:h-full lg:min-h-0">
         <div className="flex items-center justify-between mb-3">
           <h2 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">Collections</h2>
           <span className="text-xs font-mono tabular-nums text-neutral-500 dark:text-neutral-400">
@@ -212,6 +263,9 @@ export function PlaylistView({
                   <span className="truncate">{pl.name}</span>
                   <span className="text-xs font-mono tabular-nums opacity-70 ml-2 shrink-0">
                     {pl.trackIds.length}
+                    {pl.pendingTracks && pl.pendingTracks.length > 0
+                      ? `+${pl.pendingTracks.length}`
+                      : ''}
                   </span>
                 </button>
               );
@@ -219,24 +273,120 @@ export function PlaylistView({
           )}
         </div>
 
-        {/* Import Shortcuts */}
-        <div className="pt-3 mt-3 border-t border-neutral-200 dark:border-white/10 grid grid-cols-2 gap-2">
-          <button
-            type="button"
-            onClick={onTriggerUploadFiles}
-            className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium border border-neutral-200 dark:border-white/10 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/5 transition-colors"
-          >
-            <Upload className="w-3.5 h-3.5" />
-            <span>Files</span>
-          </button>
-          <button
-            type="button"
-            onClick={onTriggerUploadFolder}
-            className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium border border-neutral-200 dark:border-white/10 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/5 transition-colors"
-          >
-            <FolderPlus className="w-3.5 h-3.5" />
-            <span>Folder</span>
-          </button>
+        {/* Import Shortcuts & Playlist Sync */}
+        <div className="pt-3 mt-3 border-t border-neutral-200 dark:border-white/10 space-y-2">
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={onTriggerUploadFiles}
+              className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium border border-neutral-200 dark:border-white/10 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/5 transition-colors"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>Files</span>
+            </button>
+            <button
+              type="button"
+              onClick={onTriggerUploadFolder}
+              className="flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium border border-neutral-200 dark:border-white/10 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/5 transition-colors"
+            >
+              <FolderPlus className="w-3.5 h-3.5" />
+              <span>Folder</span>
+            </button>
+          </div>
+
+          <input
+            ref={bundleInputRef}
+            type="file"
+            accept=".json,application/json"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = '';
+              if (!file) return;
+              void onImportPlaylists(file).then((result) => {
+                if (result.ok) {
+                  setSyncFeedback({ kind: 'json', ok: true, summary: result.summary });
+                  if (result.summary.matchedPlaylistId) {
+                    setSelectedPlaylistId(result.summary.matchedPlaylistId);
+                  }
+                } else {
+                  setSyncFeedback({ kind: 'json', ok: false, error: result.error });
+                }
+              });
+            }}
+          />
+
+          <input
+            ref={zipInputRef}
+            type="file"
+            accept=".zip,application/zip"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = '';
+              if (!file) return;
+              void onImportZipBackup(file).then((result) => {
+                if (result.ok) {
+                  setSyncFeedback({ kind: 'zip', ok: true, summary: result.summary });
+                  if (result.summary.playlistSummary.matchedPlaylistId) {
+                    setSelectedPlaylistId(result.summary.playlistSummary.matchedPlaylistId);
+                  }
+                } else {
+                  setSyncFeedback({ kind: 'zip', ok: false, error: result.error });
+                }
+              });
+            }}
+          />
+
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={onExportPlaylists}
+              disabled={playlists.length === 0 || zipBusy}
+              title={
+                playlists.length === 0
+                  ? 'Create a custom playlist first to export playlist JSON'
+                  : 'Export all playlists as portable JSON'
+              }
+              className="flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-medium border border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300 hover:border-[#E05A2B] hover:text-[#E05A2B] disabled:opacity-40 transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Export JSON</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => bundleInputRef.current?.click()}
+              disabled={zipBusy}
+              title="Import playlists JSON without duplicates"
+              className="flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-medium border border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300 hover:border-[#E05A2B] hover:text-[#E05A2B] disabled:opacity-40 transition-colors"
+            >
+              <FileUp className="w-3.5 h-3.5" />
+              <span>Import JSON</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => void onExportZipBackup()}
+              disabled={!hasBackupableData || zipBusy}
+              title="Export full ZIP backup (local audio files, covers, playlists & presets)"
+              className="flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-medium border border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300 hover:border-[#E05A2B] hover:text-[#E05A2B] disabled:opacity-40 transition-colors"
+            >
+              <Archive className="w-3.5 h-3.5" />
+              <span>{zipBusy ? 'Working...' : 'Backup ZIP'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => zipInputRef.current?.click()}
+              disabled={zipBusy}
+              title="Restore full ZIP backup without duplicates"
+              className="flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-medium border border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300 hover:border-[#E05A2B] hover:text-[#E05A2B] disabled:opacity-40 transition-colors"
+            >
+              <FileUp className="w-3.5 h-3.5" />
+              <span>Restore ZIP</span>
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -356,10 +506,7 @@ export function PlaylistView({
             {currentPlaylist && (
               <button
                 type="button"
-                onClick={() => {
-                  onDeletePlaylist(currentPlaylist.id);
-                  setSelectedPlaylistId('all');
-                }}
+                onClick={() => onDeletePlaylist(currentPlaylist.id)}
                 title="Delete playlist"
                 className="p-2 rounded-lg border border-red-500/25 text-red-500 hover:bg-red-500/10 transition-colors"
               >
@@ -368,6 +515,119 @@ export function PlaylistView({
             )}
           </div>
         </div>
+
+        {/* Sync Feedback Banner */}
+        {syncFeedback && (
+          <div
+            className={`mt-3 px-3.5 py-2.5 rounded-lg border text-xs flex items-center justify-between gap-3 ${
+              syncFeedback.ok
+                ? 'border-[#E05A2B]/30 bg-[#E05A2B]/8 text-neutral-800 dark:text-neutral-100'
+                : 'border-red-500/30 bg-red-500/10 text-red-600 dark:text-red-300'
+            }`}
+          >
+            <span>
+              {syncFeedback.ok ? (
+                syncFeedback.kind === 'json' ? (
+                  <>
+                    <strong>Playlists synced:</strong>{' '}
+                    {[
+                      syncFeedback.summary.createdPlaylists > 0 &&
+                        `${syncFeedback.summary.createdPlaylists} created`,
+                      syncFeedback.summary.mergedPlaylists > 0 &&
+                        `${syncFeedback.summary.mergedPlaylists} merged`,
+                      syncFeedback.summary.unchangedPlaylists > 0 &&
+                        `${syncFeedback.summary.unchangedPlaylists} unchanged`,
+                      `${syncFeedback.summary.tracksLinked} track${
+                        syncFeedback.summary.tracksLinked === 1 ? '' : 's'
+                      } linked`,
+                      syncFeedback.summary.duplicatesSkipped > 0 &&
+                        `${syncFeedback.summary.duplicatesSkipped} duplicate${
+                          syncFeedback.summary.duplicatesSkipped === 1 ? '' : 's'
+                        } skipped`,
+                      syncFeedback.summary.pendingTracksCount > 0 &&
+                        `${syncFeedback.summary.pendingTracksCount} waiting for local files`,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </>
+                ) : (
+                  <>
+                    <strong>ZIP backup restored:</strong>{' '}
+                    {[
+                      `${syncFeedback.summary.tracksRestored} track${
+                        syncFeedback.summary.tracksRestored === 1 ? '' : 's'
+                      } restored`,
+                      syncFeedback.summary.tracksSkippedDupes > 0 &&
+                        `${syncFeedback.summary.tracksSkippedDupes} duplicate track${
+                          syncFeedback.summary.tracksSkippedDupes === 1 ? '' : 's'
+                        } skipped`,
+                      syncFeedback.summary.playlistSummary.createdPlaylists > 0 &&
+                        `${syncFeedback.summary.playlistSummary.createdPlaylists} playlists created`,
+                      syncFeedback.summary.playlistSummary.mergedPlaylists > 0 &&
+                        `${syncFeedback.summary.playlistSummary.mergedPlaylists} playlists merged`,
+                      syncFeedback.summary.presetsRestored > 0 &&
+                        `${syncFeedback.summary.presetsRestored} presets restored`,
+                      syncFeedback.summary.quotaReached &&
+                        'browser storage quota reached (some tracks could not fit)',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </>
+                )
+              ) : (
+                syncFeedback.error
+              )}
+            </span>
+            <button
+              type="button"
+              onClick={() => setSyncFeedback(null)}
+              aria-label="Dismiss sync notice"
+              className="p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Pending Unresolved Tracks Banner */}
+        {currentPlaylist?.pendingTracks && currentPlaylist.pendingTracks.length > 0 && (
+          <div className="mt-3 px-3.5 py-2.5 rounded-lg border border-amber-500/30 bg-amber-500/8 text-xs text-neutral-700 dark:text-neutral-200 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="min-w-0">
+              <p className="font-medium text-neutral-900 dark:text-white">
+                {currentPlaylist.pendingTracks.length} track
+                {currentPlaylist.pendingTracks.length === 1 ? '' : 's'} waiting for local audio
+                files
+              </p>
+              <p className="text-[11px] text-neutral-500 dark:text-neutral-400 truncate mt-0.5">
+                Drop or add folder containing:{' '}
+                {currentPlaylist.pendingTracks
+                  .slice(0, 3)
+                  .map((p) => p.fileName || p.title)
+                  .join(', ')}
+                {currentPlaylist.pendingTracks.length > 3
+                  ? ` +${currentPlaylist.pendingTracks.length - 3} more`
+                  : ''}
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={onTriggerUploadFolder}
+                className="px-2.5 py-1 rounded-md bg-neutral-900 dark:bg-white text-white dark:text-neutral-950 text-[11px] font-medium hover:opacity-90"
+              >
+                Add Folder
+              </button>
+              <button
+                type="button"
+                onClick={() => onClearPendingTracks(currentPlaylist.id)}
+                title="Clear waiting track references"
+                className="px-2 py-1 rounded-md border border-neutral-300 dark:border-white/15 text-[11px] text-neutral-600 dark:text-neutral-300 hover:text-red-500 hover:border-red-500/40"
+              >
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Track Table */}
         <div className="flex-1 overflow-y-auto thin-scroll mt-3">
@@ -516,20 +776,26 @@ export function PlaylistView({
                             </button>
                           )}
                           {addDropdownTrackId === track.id && (
-                            <div className="absolute right-0 top-8 z-30 w-44 rounded-lg bg-white dark:bg-[#181B24] border border-neutral-200 dark:border-white/15 shadow-lg py-1">
-                              {playlists.map((pl) => (
-                                <button
-                                  key={pl.id}
-                                  type="button"
-                                  onClick={() => {
-                                    onAddTrackToPlaylist(pl.id, track.id);
-                                    setAddDropdownTrackId(null);
-                                  }}
-                                  className="w-full text-left px-3 py-1.5 text-xs text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/10 truncate"
-                                >
-                                  {pl.name}
-                                </button>
-                              ))}
+                            <div className="absolute right-0 top-8 z-30 w-48 rounded-lg bg-white dark:bg-[#181B24] border border-neutral-200 dark:border-white/15 shadow-lg py-1">
+                              {playlists.map((pl) => {
+                                const alreadyIn = pl.trackIds.includes(track.id);
+                                return (
+                                  <button
+                                    key={pl.id}
+                                    type="button"
+                                    onClick={() => {
+                                      onAddTrackToPlaylist(pl.id, track.id);
+                                      setAddDropdownTrackId(null);
+                                    }}
+                                    className="w-full flex items-center justify-between gap-2 text-left px-3 py-1.5 text-xs text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-white/10"
+                                  >
+                                    <span className="truncate">{pl.name}</span>
+                                    {alreadyIn && (
+                                      <Check className="w-3.5 h-3.5 text-[#E05A2B] shrink-0" />
+                                    )}
+                                  </button>
+                                );
+                              })}
                             </div>
                           )}
                           {!track.isDemo && (

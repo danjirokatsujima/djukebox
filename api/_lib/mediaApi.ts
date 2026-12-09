@@ -350,6 +350,7 @@ export async function handleCoverArt(req: ApiRequest, res: ApiResponse): Promise
   const rawAltArtist = sanitizeQueryString(getQueryParam(req, 'altArtist'));
   const rawAltTitle = sanitizeQueryString(getQueryParam(req, 'altTitle'));
   const rawAltAlbum = sanitizeQueryString(getQueryParam(req, 'altAlbum'));
+  const forceFresh = getQueryParam(req, 'fresh') === '1';
 
   let artist = cleanMediaText(rawArtist);
   let title = cleanMediaText(rawTitle);
@@ -562,43 +563,52 @@ export async function handleCoverArt(req: ApiRequest, res: ApiResponse): Promise
     return null;
   };
 
+  const hasDistinctAlt =
+    (altArtist && altArtist.toLowerCase() !== artist.toLowerCase()) ||
+    (altTitle && altTitle.toLowerCase() !== title.toLowerCase()) ||
+    (altAlbum && altAlbum.toLowerCase() !== album.toLowerCase());
+
   let result = await searchCoverForCandidate(artist, title, album);
 
   // If primary metadata didn't match, try canonical metadata resolved from lyrics (when distinct)
   const secArtist = altArtist || artist;
   const secTitle = altTitle || title;
   const secAlbum = altAlbum || album;
-  const hasDistinctAlt =
-    (altArtist && altArtist.toLowerCase() !== artist.toLowerCase()) ||
-    (altTitle && altTitle.toLowerCase() !== title.toLowerCase()) ||
-    (altAlbum && altAlbum.toLowerCase() !== album.toLowerCase());
 
-  if (!result && hasDistinctAlt && remainingMs() >= 1000) {
+  if (!result && hasDistinctAlt && remainingMs() >= 800) {
     result = await searchCoverForCandidate(secArtist, secTitle, secAlbum);
   }
 
   if (result) {
+    const proxyParams = new URLSearchParams({ url: result.directUrl });
+    if (forceFresh) proxyParams.set('fresh', '1');
     sendJson(
       res,
       200,
       {
         found: true,
-        url: `/api/cover-proxy?url=${encodeURIComponent(result.directUrl)}`,
+        url: `/api/cover-proxy?${proxyParams.toString()}`,
         directUrl: result.directUrl,
         source: result.source,
       },
-      'public, s-maxage=3600, stale-while-revalidate=86400',
+      forceFresh ? 'no-store' : 'public, s-maxage=3600, stale-while-revalidate=86400',
     );
     return;
   }
 
-  sendJson(res, 200, { found: false, url: null, source: null });
+  sendJson(
+    res,
+    200,
+    { found: false, url: null, source: null },
+    forceFresh ? 'no-store' : undefined,
+  );
 }
 
 export async function handleCoverProxy(req: ApiRequest, res: ApiResponse): Promise<void> {
   if (!ensureGetOrHead(req, res)) return;
 
   const rawUrl = sanitizeQueryString(getQueryParam(req, 'url'), 512);
+  const forceFresh = getQueryParam(req, 'fresh') === '1';
   if (!rawUrl) {
     sendText(res, 400, 'Missing url');
     return;
@@ -685,7 +695,9 @@ export async function handleCoverProxy(req: ApiRequest, res: ApiResponse): Promi
       200,
       mimeType,
       buf,
-      'public, s-maxage=86400, max-age=86400, stale-while-revalidate=604800',
+      forceFresh
+        ? 'no-store'
+        : 'public, s-maxage=86400, max-age=86400, stale-while-revalidate=604800',
     );
   } catch {
     sendText(res, 502, 'Cover fetch failed');
