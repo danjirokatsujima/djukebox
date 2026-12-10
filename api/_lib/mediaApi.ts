@@ -283,15 +283,38 @@ export async function handleLyrics(req: ApiRequest, res: ApiResponse): Promise<v
 
   if (Array.isArray(results) && results.length > 0) {
     const withLyrics = results.filter((r) => r.syncedLyrics || r.plainLyrics);
-    const synced = withLyrics.find((r) => {
-      if (!r.syncedLyrics) return false;
-      if (duration > 0 && r.duration) {
-        return Math.abs(r.duration - duration) <= 12;
+    if (withLyrics.length > 0) {
+      let best = withLyrics[0];
+      let bestScore = -Infinity;
+
+      for (const r of withLyrics) {
+        let score = 0;
+        if (artist) {
+          const aScore = tokenOverlapScore(r.artistName || '', artist);
+          score += aScore * 2.5;
+          if (aScore < 0.25) score -= 1.5;
+        }
+        if (title) {
+          score += tokenOverlapScore(r.trackName || '', title) * 2.0;
+        }
+        if (album && r.albumName) {
+          score += tokenOverlapScore(r.albumName, album) * 0.8;
+        }
+        if (duration > 0 && r.duration) {
+          const diff = Math.abs(r.duration - duration);
+          if (diff <= 4) score += 1.1;
+          else if (diff <= 12) score += 0.65;
+          else if (diff <= 25) score += 0.15;
+          else score -= 0.7;
+        }
+        if (r.syncedLyrics) score += 0.45;
+
+        if (score > bestScore) {
+          bestScore = score;
+          best = r;
+        }
       }
-      return true;
-    });
-    const best = synced || withLyrics.find((r) => Boolean(r.syncedLyrics)) || withLyrics[0];
-    if (best) {
+
       sendJson(
         res,
         200,
@@ -398,7 +421,13 @@ export async function handleCoverArt(req: ApiRequest, res: ApiResponse): Promise
     cArtist: string,
     cTitle: string,
     cAlbum: string,
-  ): Promise<{ directUrl: string; source: string } | null> => {
+  ): Promise<{
+    directUrl: string;
+    source: string;
+    artistName?: string;
+    trackName?: string;
+    albumName?: string;
+  } | null> => {
     if ((!cArtist && !cTitle && !cAlbum) || remainingMs() < 600) return null;
 
     const scoreItunesItem = (item: ItunesItem): number => {
@@ -474,7 +503,13 @@ export async function handleCoverArt(req: ApiRequest, res: ApiResponse): Promise
       const hiRes = matchedItunes.artworkUrl100
         .replace(/^http:\/\//i, 'https://')
         .replace(/100x100bb/i, '600x600bb');
-      return { directUrl: hiRes, source: 'iTunes' };
+      return {
+        directUrl: hiRes,
+        source: 'iTunes',
+        artistName: matchedItunes.artistName || undefined,
+        trackName: matchedItunes.trackName || undefined,
+        albumName: matchedItunes.collectionName || undefined,
+      };
     }
 
     if (remainingMs() < 900) return null;
@@ -482,6 +517,18 @@ export async function handleCoverArt(req: ApiRequest, res: ApiResponse): Promise
     // 2. MusicBrainz + Cover Art Archive fallback
     const releaseIds: string[] = [];
     const releaseGroupIds: string[] = [];
+    const mbMetaByCaaUrl = new Map<
+      string,
+      { artistName?: string; trackName?: string; albumName?: string }
+    >();
+
+    const extractMbArtist = (
+      credits?: Array<{ name?: string; artist?: { name?: string } }>,
+    ): string | undefined => {
+      if (!Array.isArray(credits) || credits.length === 0) return undefined;
+      const first = credits[0];
+      return first?.name || first?.artist?.name || undefined;
+    };
 
     if (cAlbum) {
       const mbParts = [`release:"${cAlbum.replace(/"/g, '')}"`];
@@ -492,13 +539,33 @@ export async function handleCoverArt(req: ApiRequest, res: ApiResponse): Promise
         limit: '4',
       });
       const mbRel = await fetchJsonWithTimeout<{
-        releases?: Array<{ id?: string; 'release-group'?: { id?: string } }>;
+        releases?: Array<{
+          id?: string;
+          title?: string;
+          'artist-credit'?: Array<{ name?: string; artist?: { name?: string } }>;
+          'release-group'?: { id?: string; title?: string };
+        }>;
       }>(`https://musicbrainz.org/ws/2/release/?${mbParams.toString()}`, Math.min(3000, remainingMs()));
 
       for (const rel of mbRel?.releases || []) {
-        if (rel.id && /^[a-f0-9-]+$/i.test(rel.id)) releaseIds.push(rel.id);
+        const mbArtist = extractMbArtist(rel['artist-credit']);
+        const mbAlbum = rel.title || rel['release-group']?.title || undefined;
+        if (rel.id && /^[a-f0-9-]+$/i.test(rel.id)) {
+          releaseIds.push(rel.id);
+          mbMetaByCaaUrl.set(`https://coverartarchive.org/release/${rel.id}/front-500`, {
+            artistName: mbArtist,
+            albumName: mbAlbum,
+          });
+        }
         if (rel['release-group']?.id && /^[a-f0-9-]+$/i.test(rel['release-group'].id)) {
           releaseGroupIds.push(rel['release-group'].id);
+          mbMetaByCaaUrl.set(
+            `https://coverartarchive.org/release-group/${rel['release-group'].id}/front-500`,
+            {
+              artistName: mbArtist,
+              albumName: mbAlbum,
+            },
+          );
         }
       }
     }
@@ -514,18 +581,35 @@ export async function handleCoverArt(req: ApiRequest, res: ApiResponse): Promise
       const mbRec = await fetchJsonWithTimeout<{
         recordings?: Array<{
           title?: string;
-          releases?: Array<{ id?: string; 'release-group'?: { id?: string } }>;
+          'artist-credit'?: Array<{ name?: string; artist?: { name?: string } }>;
+          releases?: Array<{
+            id?: string;
+            title?: string;
+            'release-group'?: { id?: string; title?: string };
+          }>;
         }>;
       }>(`https://musicbrainz.org/ws/2/recording/?${mbParams.toString()}`, Math.min(3000, remainingMs()));
 
       for (const rec of mbRec?.recordings || []) {
+        const mbArtist = extractMbArtist(rec['artist-credit']);
         for (const rel of rec.releases || []) {
+          const mbAlbum = rel.title || rel['release-group']?.title || undefined;
           if (rel.id && /^[a-f0-9-]+$/i.test(rel.id) && !releaseIds.includes(rel.id)) {
             releaseIds.push(rel.id);
+            mbMetaByCaaUrl.set(`https://coverartarchive.org/release/${rel.id}/front-500`, {
+              artistName: mbArtist,
+              trackName: rec.title || undefined,
+              albumName: mbAlbum,
+            });
           }
           const rgId = rel['release-group']?.id;
           if (rgId && /^[a-f0-9-]+$/i.test(rgId) && !releaseGroupIds.includes(rgId)) {
             releaseGroupIds.push(rgId);
+            mbMetaByCaaUrl.set(`https://coverartarchive.org/release-group/${rgId}/front-500`, {
+              artistName: mbArtist,
+              trackName: rec.title || undefined,
+              albumName: mbAlbum,
+            });
           }
           if (releaseIds.length >= 3) break;
         }
@@ -556,7 +640,14 @@ export async function handleCoverArt(req: ApiRequest, res: ApiResponse): Promise
       );
       const firstOk = checks.find((u): u is string => Boolean(u));
       if (firstOk) {
-        return { directUrl: firstOk, source: 'Cover Art Archive' };
+        const mbMeta = mbMetaByCaaUrl.get(firstOk);
+        return {
+          directUrl: firstOk,
+          source: 'Cover Art Archive',
+          artistName: mbMeta?.artistName,
+          trackName: mbMeta?.trackName,
+          albumName: mbMeta?.albumName,
+        };
       }
     }
 
@@ -590,6 +681,9 @@ export async function handleCoverArt(req: ApiRequest, res: ApiResponse): Promise
         url: `/api/cover-proxy?${proxyParams.toString()}`,
         directUrl: result.directUrl,
         source: result.source,
+        artistName: result.artistName || null,
+        trackName: result.trackName || null,
+        albumName: result.albumName || null,
       },
       forceFresh ? 'no-store' : 'public, s-maxage=3600, stale-while-revalidate=86400',
     );

@@ -263,12 +263,29 @@ export function LyricsPanel({
   const activeIndexRef = useRef(activeIndex);
   activeIndexRef.current = activeIndex;
 
+  const lastTrackIdRef = useRef<string | null>(null);
+
   useEffect(() => {
-    if (track) {
-      setQueryArtist(track.artist === 'Unknown Artist' ? '' : track.artist);
+    if (!track) return;
+    const preferredArtist =
+      track.lyrics?.found && track.lyrics.resolvedArtist
+        ? track.lyrics.resolvedArtist
+        : track.artist === 'Unknown Artist'
+          ? ''
+          : track.artist;
+
+    if (lastTrackIdRef.current !== track.id) {
+      lastTrackIdRef.current = track.id;
+      setQueryArtist(preferredArtist);
+      setQueryTitle(track.title);
+      return;
+    }
+
+    if (!showSearch) {
+      setQueryArtist(preferredArtist);
       setQueryTitle(track.title);
     }
-  }, [track?.id]);
+  }, [track?.id, track?.artist, track?.title, track?.lyrics?.found, track?.lyrics?.resolvedArtist, showSearch]);
 
   // Immediate sync on seek, offset change, track switch, or pause
   useEffect(() => {
@@ -419,7 +436,17 @@ export function LyricsPanel({
 
           <button
             type="button"
-            onClick={() => onSearchLyrics(track.id, queryArtist, queryTitle, track.album)}
+            onClick={() => {
+              const trimmedArtist = queryArtist.trim();
+              const sameArtist = trimmedArtist.toLowerCase() === track.artist.trim().toLowerCase();
+              const searchAlbum = sameArtist ? track.album : track.lyrics?.resolvedAlbum || '';
+              onSearchLyrics(
+                track.id,
+                trimmedArtist,
+                queryTitle.trim() || track.title,
+                searchAlbum,
+              );
+            }}
             title="Refresh lyrics from internet"
             className="p-1.5 rounded-md border border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white transition-colors"
           >

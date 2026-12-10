@@ -210,7 +210,7 @@ export async function parseAudioFileMetadata(
   };
 }
 
-function cleanNonPlaceholder(val?: string | null): string {
+export function cleanNonPlaceholder(val?: string | null): string {
   const s = (val || '').trim();
   if (!s || PLACEHOLDER_META_RE.test(s)) return '';
   return s;
@@ -244,13 +244,23 @@ export interface CoverArtFetchOptions {
   preferLyricsMetadata?: boolean;
 }
 
+export interface CoverArtFetchResult {
+  coverUrl: string;
+  proxyUrl: string;
+  coverBlob: Blob | null;
+  source: CoverSource;
+  resolvedArtist: string | null;
+  resolvedTitle: string | null;
+  resolvedAlbum: string | null;
+}
+
 export async function fetchInternetCoverArt(
   artist: string,
   title: string,
   album: string,
   lyrics?: TrackLyrics | null,
   options?: CoverArtFetchOptions,
-): Promise<{ coverUrl: string; proxyUrl: string; coverBlob: Blob | null; source: CoverSource } | null> {
+): Promise<CoverArtFetchResult | null> {
   const lrcTags = lyrics?.plain ? extractLrcTags(lyrics.plain) : {};
   const resolvedArtist = cleanNonPlaceholder(lyrics?.resolvedArtist) || lrcTags.artist || '';
   const resolvedTitle = cleanNonPlaceholder(lyrics?.resolvedTitle) || lrcTags.title || '';
@@ -296,8 +306,18 @@ export async function fetchInternetCoverArt(
 
     const res = await fetch(`/api/cover-art?${params.toString()}`, fetchOpts);
     if (!res.ok) return null;
-    const data = (await res.json()) as { found?: boolean; url?: string | null };
+    const data = (await res.json()) as {
+      found?: boolean;
+      url?: string | null;
+      artistName?: string | null;
+      trackName?: string | null;
+      albumName?: string | null;
+    };
     if (!data.found || !data.url) return null;
+
+    const matchedArtist = cleanNonPlaceholder(data.artistName) || null;
+    const matchedTitle = cleanNonPlaceholder(data.trackName) || null;
+    const matchedAlbum = cleanNonPlaceholder(data.albumName) || null;
 
     // Fetch via proxy into Blob for offline IndexedDB caching
     try {
@@ -310,6 +330,9 @@ export async function fetchInternetCoverArt(
             proxyUrl: data.url,
             coverBlob: blob,
             source: 'internet',
+            resolvedArtist: matchedArtist,
+            resolvedTitle: matchedTitle,
+            resolvedAlbum: matchedAlbum,
           };
         }
       }
@@ -322,6 +345,9 @@ export async function fetchInternetCoverArt(
       proxyUrl: data.url,
       coverBlob: null,
       source: 'internet',
+      resolvedArtist: matchedArtist,
+      resolvedTitle: matchedTitle,
+      resolvedAlbum: matchedAlbum,
     };
   } catch {
     return null;

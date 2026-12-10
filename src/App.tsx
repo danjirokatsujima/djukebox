@@ -17,6 +17,7 @@ import type {
 } from './types/music';
 import {
   analyzeAudioBufferPeaksAndBpm,
+  cleanNonPlaceholder,
   extractLrcTags,
   fetchDynamicLyrics,
   fetchInternetCoverArt,
@@ -456,39 +457,107 @@ export default function App() {
         );
         if (res) {
           foundResult = true;
-          const prevCover = tracksRef.current.find((t) => t.id === track.id)?.coverUrl;
+          const latestTrack = tracksRef.current.find((t) => t.id === track.id) || track;
+          const prevCover = latestTrack.coverUrl;
+          const lyricsArtist = cleanNonPlaceholder(latestTrack.lyrics?.resolvedArtist);
+          const lyricsAlbum = cleanNonPlaceholder(latestTrack.lyrics?.resolvedAlbum);
+          const coverArtist = cleanNonPlaceholder(res.resolvedArtist);
+          const coverAlbum = cleanNonPlaceholder(res.resolvedAlbum);
+
+          const preferredLyricsArtist =
+            lyricsArtist &&
+            coverArtist &&
+            coverArtist.toLowerCase() === lyricsArtist.toLowerCase()
+              ? coverArtist
+              : lyricsArtist;
+
+          let nextArtist = latestTrack.artist;
+          if (options?.preferLyricsMetadata && (preferredLyricsArtist || coverArtist)) {
+            nextArtist = preferredLyricsArtist || coverArtist;
+          } else if (latestTrack.artist === 'Unknown Artist' && (coverArtist || preferredLyricsArtist)) {
+            nextArtist = coverArtist || preferredLyricsArtist;
+          } else if (options?.manual && latestTrack.lyrics?.found && preferredLyricsArtist) {
+            nextArtist = preferredLyricsArtist;
+          }
+
+          const artistChanged = nextArtist.toLowerCase() !== latestTrack.artist.toLowerCase();
+          let nextAlbum = latestTrack.album;
+          if (artistChanged) {
+            nextAlbum = coverAlbum || lyricsAlbum || '';
+          } else if ((options?.preferLyricsMetadata || options?.manual) && (coverAlbum || lyricsAlbum)) {
+            nextAlbum = coverAlbum || lyricsAlbum;
+          } else if (!latestTrack.album && (coverAlbum || lyricsAlbum)) {
+            nextAlbum = coverAlbum || lyricsAlbum;
+          }
+
           setTracks((prev) =>
             prev.map((t) =>
               t.id === track.id
-                ? { ...t, coverUrl: res.coverUrl, coverSource: res.source }
+                ? {
+                    ...t,
+                    coverUrl: res.coverUrl,
+                    coverSource: res.source,
+                    artist: nextArtist,
+                    album: nextAlbum,
+                  }
                 : t,
             ),
           );
           if (prevCover && prevCover !== res.coverUrl && prevCover.startsWith('blob:')) {
             URL.revokeObjectURL(prevCover);
           }
-          void updateTrackMetadataInDb(track.id, {
+
+          const dbPatch: {
+            coverBlob?: Blob;
+            coverUrl: string | null;
+            coverSource: Track['coverSource'];
+            artist?: string;
+            album?: string;
+          } = {
             coverBlob: res.coverBlob || undefined,
             coverUrl: res.coverBlob ? null : res.proxyUrl,
             coverSource: res.source,
-          });
+          };
+          if (nextArtist !== latestTrack.artist) dbPatch.artist = nextArtist;
+          if (nextAlbum !== latestTrack.album) dbPatch.album = nextAlbum;
+          void updateTrackMetadataInDb(track.id, dbPatch);
+
           if (options?.manual) {
             showNotice('Updated cover art from online search', 3200);
           }
-        } else if (options?.manual) {
-          const hasAnyQuery = Boolean(
-            (track.artist && track.artist !== 'Unknown Artist') ||
-              track.title ||
-              track.album ||
-              track.lyrics?.resolvedArtist ||
-              track.lyrics?.resolvedTitle,
-          );
-          showNotice(
-            hasAnyQuery
-              ? 'No matching cover art found online for this track'
-              : 'Refine artist or track title in Lyrics search to look up cover art',
-            4000,
-          );
+        } else {
+          const latestTrack = tracksRef.current.find((t) => t.id === track.id) || track;
+          if (options?.manual && latestTrack.lyrics?.found) {
+            const lyricsArtist = cleanNonPlaceholder(latestTrack.lyrics.resolvedArtist);
+            const lyricsAlbum = cleanNonPlaceholder(latestTrack.lyrics.resolvedAlbum);
+            if (lyricsArtist && lyricsArtist.toLowerCase() !== latestTrack.artist.toLowerCase()) {
+              const nextAlbum = lyricsAlbum || '';
+              setTracks((prev) =>
+                prev.map((t) =>
+                  t.id === track.id ? { ...t, artist: lyricsArtist, album: nextAlbum } : t,
+                ),
+              );
+              void updateTrackMetadataInDb(track.id, {
+                artist: lyricsArtist,
+                album: nextAlbum,
+              });
+            }
+          }
+          if (options?.manual) {
+            const hasAnyQuery = Boolean(
+              (latestTrack.artist && latestTrack.artist !== 'Unknown Artist') ||
+                latestTrack.title ||
+                latestTrack.album ||
+                latestTrack.lyrics?.resolvedArtist ||
+                latestTrack.lyrics?.resolvedTitle,
+            );
+            showNotice(
+              hasAnyQuery
+                ? 'No matching cover art found online for this track'
+                : 'Refine artist or track title in Lyrics search to look up cover art',
+              4000,
+            );
+          }
         }
       } finally {
         queuedRetry = coverLookupInFlightRef.current.get(track.id) || null;
@@ -514,7 +583,7 @@ export default function App() {
     [showNotice],
   );
 
-  // Lyrics lookup helper (also teaches cover art module from resolved lyrics metadata)
+  // Lyrics lookup helper (also teaches cover art module & track metadata from resolved lyrics)
   const lookupLyricsForTrack = useCallback(
     async (
       trackId: string,
@@ -529,30 +598,52 @@ export default function App() {
       setLyricsLoading(false);
 
       const currentTrack = tracksRef.current.find((t) => t.id === trackId);
+      const candidateArtist = result.found
+        ? cleanNonPlaceholder(result.resolvedArtist) ||
+          (fromManualSearch ? cleanNonPlaceholder(artist) : '')
+        : '';
+      const shouldUpdateArtist = Boolean(
+        currentTrack &&
+          candidateArtist &&
+          (fromManualSearch || currentTrack.artist === 'Unknown Artist'),
+      );
       const nextArtist =
-        currentTrack && currentTrack.artist === 'Unknown Artist' && result.resolvedArtist
-          ? result.resolvedArtist
-          : currentTrack?.artist;
-      const nextAlbum =
-        currentTrack && !currentTrack.album && result.resolvedAlbum
-          ? result.resolvedAlbum
-          : currentTrack?.album;
+        shouldUpdateArtist && currentTrack ? candidateArtist : currentTrack?.artist;
+
+      const artistChanged = Boolean(
+        currentTrack &&
+          nextArtist &&
+          nextArtist.toLowerCase() !== currentTrack.artist.toLowerCase(),
+      );
+      const candidateAlbum = result.found ? cleanNonPlaceholder(result.resolvedAlbum) : '';
+      let nextAlbum = currentTrack?.album;
+      if (currentTrack && result.found) {
+        if (candidateAlbum && (!currentTrack.album || fromManualSearch || artistChanged)) {
+          nextAlbum = candidateAlbum;
+        } else if (artistChanged) {
+          nextAlbum = '';
+        }
+      }
 
       setTracks((prev) =>
         prev.map((t) => {
           if (t.id !== trackId) return t;
           return {
             ...t,
-            artist: t.artist === 'Unknown Artist' && result.resolvedArtist ? result.resolvedArtist : t.artist,
-            album: !t.album && result.resolvedAlbum ? result.resolvedAlbum : t.album,
+            artist: nextArtist ?? t.artist,
+            album: nextAlbum ?? t.album,
             lyrics: result,
           };
         }),
       );
 
       const dbPatch: { lyrics: typeof result; artist?: string; album?: string } = { lyrics: result };
-      if (nextArtist && currentTrack && nextArtist !== currentTrack.artist) dbPatch.artist = nextArtist;
-      if (nextAlbum && currentTrack && nextAlbum !== currentTrack.album) dbPatch.album = nextAlbum;
+      if (nextArtist !== undefined && currentTrack && nextArtist !== currentTrack.artist) {
+        dbPatch.artist = nextArtist;
+      }
+      if (nextAlbum !== undefined && currentTrack && nextAlbum !== currentTrack.album) {
+        dbPatch.album = nextAlbum;
+      }
       void updateTrackMetadataInDb(trackId, dbPatch);
 
       if (
@@ -561,20 +652,23 @@ export default function App() {
         currentTrack.coverSource !== 'embedded' &&
         currentTrack.coverSource !== 'folder'
       ) {
-        const revealedArtist = currentTrack.artist === 'Unknown Artist' && Boolean(result.resolvedArtist);
-        const revealedAlbum = !currentTrack.album && Boolean(result.resolvedAlbum);
+        const revealedArtist = Boolean(
+          currentTrack.artist === 'Unknown Artist' && result.resolvedArtist,
+        );
+        const revealedAlbum = Boolean(!currentTrack.album && result.resolvedAlbum);
         const missingCover = !currentTrack.coverUrl || currentTrack.coverSource === 'none';
 
-        if (missingCover || revealedArtist || revealedAlbum || fromManualSearch) {
+        if (missingCover || revealedArtist || revealedAlbum || artistChanged || fromManualSearch) {
           const enrichedTrack: Track = {
             ...currentTrack,
             artist: nextArtist || currentTrack.artist,
-            album: nextAlbum || currentTrack.album,
+            album: nextAlbum ?? currentTrack.album,
             lyrics: result,
           };
           void lookupInternetCoverForTrack(enrichedTrack, {
             bypassCache: fromManualSearch,
-            preferLyricsMetadata: fromManualSearch || revealedArtist || revealedAlbum,
+            preferLyricsMetadata:
+              fromManualSearch || revealedArtist || revealedAlbum || artistChanged,
           });
         }
       }
