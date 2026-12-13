@@ -1,4 +1,4 @@
-import { Loader2, Minus, Plus, RefreshCw, Search } from 'lucide-react';
+import { Loader2, Maximize2, Minimize2, Minus, Plus, RefreshCw, Search } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { audioEngine } from '../audio/AudioEngine';
 import type { SyncedLyricLine, Track } from '../types/music';
@@ -9,6 +9,8 @@ interface LyricsPanelProps {
   duration?: number;
   isPlaying?: boolean;
   loading: boolean;
+  isMaximized?: boolean;
+  onToggleMaximize?: () => void;
   onSeek: (timeSec: number) => void;
   onSearchLyrics: (trackId: string, artist: string, title: string, album: string) => void;
   onAdjustOffset: (trackId: string, offsetSeconds: number) => void;
@@ -230,6 +232,8 @@ export function LyricsPanel({
   duration = 0,
   isPlaying = false,
   loading,
+  isMaximized = false,
+  onToggleMaximize,
   onSeek,
   onSearchLyrics,
   onAdjustOffset,
@@ -372,14 +376,20 @@ export function LyricsPanel({
   }
 
   return (
-    <div className="h-full flex flex-col min-h-0">
+    <div className={`h-full flex flex-col min-h-0 ${isMaximized ? 'max-w-3xl w-full mx-auto' : ''}`}>
       {/* Header controls */}
       <div className="flex items-center justify-between gap-2 pb-3 border-b border-neutral-200 dark:border-white/10 shrink-0">
         <div className="min-w-0">
           <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100 truncate">
-            Lyrics
+            {isMaximized ? `Lyrics · ${track.title}` : 'Lyrics'}
           </h3>
           <div className="flex items-center gap-1.5 text-xs text-neutral-500 dark:text-neutral-400 truncate">
+            {isMaximized && (
+              <>
+                <span className="truncate">{track.artist}</span>
+                <span aria-hidden="true">·</span>
+              </>
+            )}
             <span>
               {hasTrueSync
                 ? 'Synced · Karaoke'
@@ -452,6 +462,22 @@ export function LyricsPanel({
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           </button>
+
+          {onToggleMaximize && (
+            <button
+              type="button"
+              onClick={onToggleMaximize}
+              title={isMaximized ? 'Restore grid layout (Esc)' : 'Maximize Lyrics'}
+              aria-label={isMaximized ? 'Restore grid layout' : 'Maximize Lyrics'}
+              className="p-1.5 rounded-md border border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300 hover:border-[#E05A2B] hover:text-[#E05A2B] transition-colors"
+            >
+              {isMaximized ? (
+                <Minimize2 className="w-3.5 h-3.5" />
+              ) : (
+                <Maximize2 className="w-3.5 h-3.5" />
+              )}
+            </button>
+          )}
         </div>
       </div>
 
@@ -500,7 +526,12 @@ export function LyricsPanel({
       )}
 
       {/* Lyrics scroll area */}
-      <div ref={containerRef} className="relative flex-1 overflow-y-auto thin-scroll py-4 pr-1">
+      <div
+        ref={containerRef}
+        className={`relative flex-1 overflow-y-auto thin-scroll pr-1 ${
+          isMaximized ? 'py-6 pb-20' : 'py-4'
+        }`}
+      >
         {loading ? (
           <div className="h-full flex flex-col items-center justify-center gap-2 text-neutral-500 dark:text-neutral-400">
             <Loader2 className="w-5 h-5 animate-spin text-[#E05A2B]" />
@@ -514,7 +545,7 @@ export function LyricsPanel({
             </p>
           </div>
         ) : displayLines.length > 0 ? (
-          <div className="space-y-1.5">
+          <div className={isMaximized ? 'space-y-2.5' : 'space-y-1.5'}>
             {displayLines.map((line, idx) => {
               const isActive = idx === activeIndex;
               const isPast = idx < activeIndex;
@@ -536,14 +567,22 @@ export function LyricsPanel({
                         } as CSSProperties)
                       : undefined
                   }
-                  className={`relative w-full text-left px-2.5 py-2 rounded-md transition-all duration-150 block overflow-hidden ${
+                  className={`relative w-full text-left rounded-md transition-all duration-150 block overflow-hidden ${
+                    isMaximized ? 'px-4 py-3' : 'px-2.5 py-2'
+                  } ${
                     isActive
-                      ? 'karaoke-row font-semibold text-base bg-neutral-200/75 dark:bg-white/[0.08]'
+                      ? `karaoke-row font-semibold bg-neutral-200/75 dark:bg-white/[0.08] ${
+                          isMaximized ? 'text-xl sm:text-2xl' : 'text-base'
+                        }`
                       : line.isSectionHeader
                         ? 'text-xs font-semibold tracking-wide uppercase text-neutral-400/90 dark:text-neutral-500 pt-3'
                         : isPast
-                          ? 'text-neutral-400 dark:text-neutral-500 text-sm hover:text-neutral-700 dark:hover:text-neutral-300'
-                          : 'text-neutral-600 dark:text-neutral-400 text-sm hover:text-neutral-900 dark:hover:text-neutral-200'
+                          ? `text-neutral-400 dark:text-neutral-500 hover:text-neutral-700 dark:hover:text-neutral-300 ${
+                              isMaximized ? 'text-base sm:text-lg' : 'text-sm'
+                            }`
+                          : `text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-200 ${
+                              isMaximized ? 'text-base sm:text-lg' : 'text-sm'
+                            }`
                   }`}
                 >
                   {isActive ? (

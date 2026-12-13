@@ -1,4 +1,4 @@
-import { Plus, RotateCcw, SlidersHorizontal, Sparkles, Trash2, X } from 'lucide-react';
+import { Maximize2, Minimize2, Plus, RotateCcw, SlidersHorizontal, Sparkles, Trash2, X } from 'lucide-react';
 import { useState } from 'react';
 import type { VisualizerEffectId, VisualizerParams, VisualizerPreset } from '../types/music';
 import { VisualizerCanvas } from './VisualizerCanvas';
@@ -11,6 +11,8 @@ interface VisualizerPanelProps {
   presets: VisualizerPreset[];
   selectedPresetId: string;
   controlsOpen: boolean;
+  isMaximized?: boolean;
+  onToggleMaximize?: () => void;
   onToggleControls: () => void;
   onSelectEffect: (effect: VisualizerEffectId) => void;
   onUpdateParams: (patch: Partial<VisualizerParams>) => void;
@@ -45,6 +47,8 @@ export function VisualizerPanel({
   presets,
   selectedPresetId,
   controlsOpen,
+  isMaximized = false,
+  onToggleMaximize,
   onToggleControls,
   onSelectEffect,
   onUpdateParams,
@@ -72,19 +76,37 @@ export function VisualizerPanel({
           </span>
         </div>
 
-        <button
-          type="button"
-          onClick={onToggleControls}
-          aria-expanded={controlsOpen}
-          className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border transition-colors shrink-0 ${
-            controlsOpen
-              ? 'border-[#E05A2B] bg-[#E05A2B] text-white'
-              : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300 hover:border-[#E05A2B] hover:text-[#E05A2B]'
-          }`}
-        >
-          {controlsOpen ? <X className="w-3.5 h-3.5" /> : <SlidersHorizontal className="w-3.5 h-3.5" />}
-          <span>{controlsOpen ? 'Hide Controls' : 'Controls'}</span>
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={onToggleControls}
+            aria-expanded={controlsOpen}
+            className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium border transition-colors shrink-0 ${
+              controlsOpen
+                ? 'border-[#E05A2B] bg-[#E05A2B] text-white'
+                : 'border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300 hover:border-[#E05A2B] hover:text-[#E05A2B]'
+            }`}
+          >
+            {controlsOpen ? <X className="w-3.5 h-3.5" /> : <SlidersHorizontal className="w-3.5 h-3.5" />}
+            <span>{controlsOpen ? 'Hide Controls' : 'Controls'}</span>
+          </button>
+
+          {onToggleMaximize && (
+            <button
+              type="button"
+              onClick={onToggleMaximize}
+              title={isMaximized ? 'Restore grid layout (Esc)' : 'Maximize Visualizer'}
+              aria-label={isMaximized ? 'Restore grid layout' : 'Maximize Visualizer'}
+              className="p-1.5 rounded-md border border-neutral-200 dark:border-white/10 text-neutral-600 dark:text-neutral-300 hover:border-[#E05A2B] hover:text-[#E05A2B] transition-colors"
+            >
+              {isMaximized ? (
+                <Minimize2 className="w-3.5 h-3.5" />
+              ) : (
+                <Maximize2 className="w-3.5 h-3.5" />
+              )}
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Canvas + Optional In-Box Controls Overlay */}
@@ -98,7 +120,13 @@ export function VisualizerPanel({
         />
 
         {controlsOpen && (
-          <div className="absolute inset-x-2.5 bottom-2.5 z-20 max-h-[calc(100%-1.25rem)] overflow-y-auto thin-scroll rounded-xl bg-white/95 dark:bg-[#12141A]/95 border border-neutral-200 dark:border-white/15 shadow-xl p-3 space-y-3">
+          <div
+            className={`absolute z-20 overflow-y-auto thin-scroll rounded-xl bg-white/95 dark:bg-[#12141A]/95 border border-neutral-200 dark:border-white/15 shadow-xl p-3 space-y-3 ${
+              isMaximized
+                ? 'inset-x-3 sm:inset-x-auto sm:left-1/2 sm:-translate-x-1/2 sm:w-full sm:max-w-2xl bottom-18 sm:bottom-20 max-h-[calc(100%-5.5rem)]'
+                : 'inset-x-2.5 bottom-2.5 max-h-[calc(100%-1.25rem)]'
+            }`}
+          >
             {/* Effects Selector */}
             <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg bg-neutral-100 dark:bg-white/5">
               {EFFECTS.map((ef) => {
