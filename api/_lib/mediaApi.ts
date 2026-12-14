@@ -131,7 +131,7 @@ function normalizeTokens(str: string): string[] {
     .toLowerCase()
     .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .split(/\s+/)
     .filter((w) => w.length > 0);
 }
@@ -284,18 +284,23 @@ export async function handleLyrics(req: ApiRequest, res: ApiResponse): Promise<v
   if (Array.isArray(results) && results.length > 0) {
     const withLyrics = results.filter((r) => r.syncedLyrics || r.plainLyrics);
     if (withLyrics.length > 0) {
-      let best = withLyrics[0];
+      let best: LrclibRecord | null = null;
       let bestScore = -Infinity;
 
       for (const r of withLyrics) {
+        const aScore = artist ? tokenOverlapScore(r.artistName || '', artist) : 0;
+        const tScore = title ? tokenOverlapScore(r.trackName || '', title) : 0;
+
+        // Reject clearly wrong artist or title when supplied
+        if (artist && aScore < 0.34) continue;
+        if (title && tScore < 0.3) continue;
+
         let score = 0;
         if (artist) {
-          const aScore = tokenOverlapScore(r.artistName || '', artist);
           score += aScore * 2.5;
-          if (aScore < 0.25) score -= 1.5;
         }
         if (title) {
-          score += tokenOverlapScore(r.trackName || '', title) * 2.0;
+          score += tScore * 2.0;
         }
         if (album && r.albumName) {
           score += tokenOverlapScore(r.albumName, album) * 0.8;
@@ -315,22 +320,24 @@ export async function handleLyrics(req: ApiRequest, res: ApiResponse): Promise<v
         }
       }
 
-      sendJson(
-        res,
-        200,
-        {
-          found: true,
-          syncedLyrics: best.syncedLyrics || null,
-          plainLyrics: best.plainLyrics || null,
-          instrumental: Boolean(best.instrumental),
-          source: 'LRCLIB',
-          trackName: best.trackName || title,
-          artistName: best.artistName || artist,
-          albumName: best.albumName || null,
-        },
-        'public, s-maxage=3600, stale-while-revalidate=86400',
-      );
-      return;
+      if (best) {
+        sendJson(
+          res,
+          200,
+          {
+            found: true,
+            syncedLyrics: best.syncedLyrics || null,
+            plainLyrics: best.plainLyrics || null,
+            instrumental: Boolean(best.instrumental),
+            source: 'LRCLIB',
+            trackName: best.trackName || title,
+            artistName: best.artistName || artist,
+            albumName: best.albumName || null,
+          },
+          'public, s-maxage=3600, stale-while-revalidate=86400',
+        );
+        return;
+      }
     }
   }
 
