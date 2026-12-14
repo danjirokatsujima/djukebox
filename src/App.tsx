@@ -48,6 +48,7 @@ import {
   loadPersistedPlaylistsTabState,
   loadSavedTheme,
   loadSavedView,
+  requestPersistentStorage,
   saveActiveView,
   savePersistedPlayerState,
   savePlaylistRecord,
@@ -55,6 +56,7 @@ import {
   saveTrackRecord,
   saveVisualizerPresetRecord,
   updateTrackMetadataInDb,
+  type DbWriteResult,
 } from './utils/storage';
 import {
   exportFullZipBackup,
@@ -236,6 +238,19 @@ export default function App() {
     }
   }, []);
 
+  const reportDbWriteFailure = useCallback(
+    (res: DbWriteResult) => {
+      if (res.ok || res.notFound) return;
+      showNotice(
+        res.quotaExceeded
+          ? 'Browser storage is full — changes were applied for this session only. Export a ZIP backup or free space.'
+          : 'Could not save metadata changes to browser storage.',
+        6000,
+      );
+    },
+    [showNotice],
+  );
+
   const playerTracks = useMemo(
     () => (hideSamples ? tracks.filter((t) => !t.isDemo) : tracks),
     [tracks, hideSamples],
@@ -304,6 +319,9 @@ export default function App() {
       ]);
 
       if (cancelled) return;
+      if (savedRecords.length > 0) {
+        void requestPersistentStorage();
+      }
 
       const restoredTracks: Track[] = [];
       for (const rec of savedRecords) {
@@ -520,9 +538,10 @@ export default function App() {
           };
           if (nextArtist !== latestTrack.artist) dbPatch.artist = nextArtist;
           if (nextAlbum !== latestTrack.album) dbPatch.album = nextAlbum;
-          void updateTrackMetadataInDb(track.id, dbPatch);
-
-          if (options?.manual) {
+          const dbRes = await updateTrackMetadataInDb(track.id, dbPatch);
+          if (!dbRes.ok && !dbRes.notFound) {
+            reportDbWriteFailure(dbRes);
+          } else if (options?.manual) {
             showNotice('Updated cover art from online search', 3200);
           }
         } else {
@@ -537,10 +556,11 @@ export default function App() {
                   t.id === track.id ? { ...t, artist: lyricsArtist, album: nextAlbum } : t,
                 ),
               );
-              void updateTrackMetadataInDb(track.id, {
+              const dbRes = await updateTrackMetadataInDb(track.id, {
                 artist: lyricsArtist,
                 album: nextAlbum,
               });
+              reportDbWriteFailure(dbRes);
             }
           }
           if (options?.manual) {
@@ -580,7 +600,7 @@ export default function App() {
         }
       }
     },
-    [showNotice],
+    [reportDbWriteFailure, showNotice],
   );
 
   // Lyrics lookup helper (also teaches cover art module & track metadata from resolved lyrics)
@@ -644,7 +664,8 @@ export default function App() {
       if (nextAlbum !== undefined && currentTrack && nextAlbum !== currentTrack.album) {
         dbPatch.album = nextAlbum;
       }
-      void updateTrackMetadataInDb(trackId, dbPatch);
+      const dbRes = await updateTrackMetadataInDb(trackId, dbPatch);
+      reportDbWriteFailure(dbRes);
 
       if (
         result.found &&
@@ -673,7 +694,7 @@ export default function App() {
         }
       }
     },
-    [lookupInternetCoverForTrack],
+    [lookupInternetCoverForTrack, reportDbWriteFailure],
   );
 
   // Load selected track into Player <audio> element
@@ -836,11 +857,13 @@ export default function App() {
         `Importing ${audioFiles.length} audio file${audioFiles.length > 1 ? 's' : ''}...`,
         0,
       );
+      void requestPersistentStorage();
       const folderImagesMap = indexFolderImages(files);
       const ctx = audioEngine.ensureInitialized();
 
       const addedTracks: Track[] = [];
       let skippedDuplicates = 0;
+      let quotaExceededCount = 0;
 
       for (const file of audioFiles) {
         const folderPath = getFolderPath(file);
@@ -922,8 +945,8 @@ export default function App() {
 
         addedTracks.push(track);
 
-        // Save to IndexedDB
-        void saveTrackRecord({
+        // Save to IndexedDB before follow-up cover/lyrics lookups touch this record
+        const saveRes = await saveTrackRecord({
           id: track.id,
           title: track.title,
           artist: track.artist,
@@ -941,6 +964,9 @@ export default function App() {
           waveformPeaks: track.waveformPeaks,
           addedAt: track.addedAt,
         });
+        if (!saveRes.ok) {
+          quotaExceededCount += 1;
+        }
       }
 
       const nextLibrary = [...addedTracks, ...tracksRef.current];
@@ -983,7 +1009,15 @@ export default function App() {
           `${reconciled.linkedCount} pending playlist track${reconciled.linkedCount === 1 ? '' : 's'} linked`,
         );
       }
-      showNotice(noticeParts.length > 0 ? noticeParts.join(' · ') : null, 4500);
+      if (quotaExceededCount > 0) {
+        noticeParts.push(
+          `${quotaExceededCount} could not be saved (browser storage full)`,
+        );
+      }
+      showNotice(
+        noticeParts.length > 0 ? noticeParts.join(' · ') : null,
+        quotaExceededCount > 0 ? 6500 : 4500,
+      );
 
       // Step 3 of Cover Art Waterfall: throttled internet search (max 2 concurrent) for tracks lacking embedded/folder cover art
       const missingCoverTracks = addedTracks.filter((tr) => !tr.coverUrl);
@@ -1257,6 +1291,7 @@ export default function App() {
         return { ok: false, error: 'A backup operation is already in progress.' };
       }
       setZipBusy(true);
+      void requestPersistentStorage();
       try {
         const result = await importFullZipBackup({
           file,
@@ -1498,7 +1533,7 @@ export default function App() {
       prev.map((t) => {
         if (t.id !== trackId || !t.lyrics) return t;
         const updatedLyrics = { ...t.lyrics, offsetSeconds };
-        void updateTrackMetadataInDb(trackId, { lyrics: updatedLyrics });
+        void updateTrackMetadataInDb(trackId, { lyrics: updatedLyrics }).then(reportDbWriteFailure);
         return { ...t, lyrics: updatedLyrics };
       }),
     );
